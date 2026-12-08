@@ -233,6 +233,7 @@ private:
 
         QWidget* parent = nullptr;
         QMenu* mMenu = nullptr;
+        QAction* placeholder = nullptr;
         int hMenu = -1;
         int hParentMenu = -1;
         bool globalMenu = false;
@@ -251,6 +252,7 @@ private:
     QString nestedMenuEntryDescription(const MenuEntryInfo & entry);
     void clearMenuHelper(int hMenu, bool markAsDeleted);
     void clearMenuImpl(int hMenu, bool erase);
+    void updatePluginMenuState(int hMenu);
 
     bool bCanClose;
     bool bExitWhenDetached;
@@ -276,10 +278,12 @@ protected:
     void dragEnterEvent(QDragEnterEvent* pEvent) override;
     void dropEvent(QDropEvent* pEvent) override;
     bool event(QEvent* event) override;
+    bool nativeEvent(const QByteArray & eventType, void* message, long* result) override;
 
 private slots:
     void setupLanguagesMenu2();
     void updateStyle();
+    void updateFont();
 
     void on_actionFaq_triggered();
     void on_actionReloadStylesheet_triggered();

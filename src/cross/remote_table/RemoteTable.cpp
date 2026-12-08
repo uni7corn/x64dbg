@@ -15,6 +15,8 @@
 RemoteTable::RemoteTable(QWidget* parent)
     : AbstractStdTable(parent)
 {
+    setAccessibleName(tr("Remote Table"));
+
     std::map<ColumnIndex, std::pair<int, QString>> columns;
     columns[ColAddress] = { 50, tr("Address") };
     columns[ColData] = { 50, tr("Data") };
@@ -147,7 +149,8 @@ duint RemoteTable::sliderMovedHook(QScrollBar::SliderAction action, duint value,
         default:
             return "<unknown>";
         }
-    }();
+    }
+    ();
     //qDebug() << "sliderMovedHook" << actionName << "value" << value << "delta" << delta;
     return AbstractStdTable::sliderMovedHook(action, value, delta);
 }

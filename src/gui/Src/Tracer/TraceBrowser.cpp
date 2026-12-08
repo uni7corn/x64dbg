@@ -46,6 +46,7 @@ TraceBrowser::TraceBrowser(TraceFileReader* traceFile, TraceWidget* parent) : Ab
     setupRightClickContextMenu();
 
     Initialize();
+    tokenizerConfigUpdatedSlot();
 
     connect(Bridge::getBridge(), SIGNAL(updateTraceBrowser()), this, SLOT(updateSlot()));
     connect(Bridge::getBridge(), SIGNAL(gotoTraceIndex(duint)), this, SLOT(gotoIndexSlot(duint)));
@@ -80,13 +81,15 @@ bool TraceBrowser::toggleTraceRecording(QWidget* parent)
     }
     else
     {
+        duint saveInProgramDir = 0;
+        BridgeSettingGetUint("Engine", "SaveDatabaseInProgramDirectory", &saveInProgramDir);
         auto extension = ArchValue(".trace32", ".trace64");
         BrowseDialog browse(
             parent,
             tr("Start trace recording"),
             tr("Trace recording file"),
             tr("Trace recordings (*%1);;All files (*.*)").arg(extension),
-            getDbPath(mainModuleName() + extension, true),
+            saveInProgramDir ? getProgramPath(mainModuleName() + extension, true) : getDbPath(mainModuleName() + extension, true),
             true
         );
         if(browse.exec() == QDialog::Accepted)
@@ -100,7 +103,7 @@ bool TraceBrowser::toggleTraceRecording(QWidget* parent)
     return false;
 }
 
-QString TraceBrowser::getAddrText(dsint cur_addr, char label[MAX_LABEL_SIZE], bool getLabel)
+QString TraceBrowser::getAddrText(dsint cur_addr, char label[MAX_LABEL_SIZE], bool getLabel) const
 {
     QString addrText = "";
     if(mRvaDisplayEnabled) //RVA display
@@ -854,7 +857,7 @@ void TraceBrowser::setupRightClickContextMenu()
     copyMenu->addAction(makeShortcutAction(DIcon("copy_address"), tr("Address"), SLOT(copyCipSlot()), "ActionCopyAddress"));
     copyMenu->addAction(makeShortcutAction(DIcon("copy_address"), tr("&RVA"), SLOT(copyRvaSlot()), "ActionCopyRva"), isDebugging);
     copyMenu->addAction(makeShortcutAction(DIcon("fileoffset"), tr("&File Offset"), SLOT(copyFileOffsetSlot()), "ActionCopyFileOffset"), isDebugging);
-    copyMenu->addAction(makeAction(DIcon("copy_disassembly"), tr("Disassembly"), SLOT(copyDisassemblySlot())));
+    copyMenu->addAction(makeShortcutAction(DIcon("copy_disassembly"), tr("Disassembly"), SLOT(copyDisassemblySlot()), "ActionCopyDisassembly"));
     copyMenu->addAction(makeAction(DIcon("copy_address"), tr("Index"), SLOT(copyIndexSlot())));
 
     mMenuBuilder->addMenu(makeMenu(DIcon("copy"), tr("&Copy")), copyMenu);
@@ -1033,6 +1036,7 @@ void TraceBrowser::mousePressEvent(QMouseEvent* event)
                 setSingleSelection(index);
             mHistory.addVaToHistory(index);
             emit selectionChanged(getInitialSelection());
+            accessibilityMousePressSetColumn(event);
         }
         updateViewport();
         return;
@@ -1118,25 +1122,27 @@ void TraceBrowser::keyPressEvent(QKeyEvent* event)
     auto visibleindex = curindex;
     if((key == Qt::Key_Up || key == Qt::Key_Down) && getTraceFile())
     {
+        auto setSelectionCaret = [this](duint caret)
+        {
+            auto anchor = getInitialSelection();
+            mSelection.fromIndex = qMin(anchor, caret);
+            mSelection.toIndex = qMax(anchor, caret);
+        };
+        auto selectionCaret = [this]()
+        {
+            auto anchor = getInitialSelection();
+            return anchor == getSelectionStart() ? getSelectionEnd() : getSelectionStart();
+        };
+
         if(key == Qt::Key_Up)
         {
             if(event->modifiers() == Qt::ShiftModifier)
             {
-                if(curindex == getSelectionStart())
+                auto caret = selectionCaret();
+                if(caret > 0)
                 {
-                    if(getSelectionEnd() > 0)
-                    {
-                        visibleindex = getSelectionEnd() - 1;
-                        expandSelectionUpTo(visibleindex);
-                    }
-                }
-                else
-                {
-                    if(getSelectionStart() > 0)
-                    {
-                        visibleindex = getSelectionStart() - 1;
-                        expandSelectionUpTo(visibleindex);
-                    }
+                    visibleindex = caret - 1;
+                    setSelectionCaret(visibleindex);
                 }
             }
             else
@@ -1150,12 +1156,17 @@ void TraceBrowser::keyPressEvent(QKeyEvent* event)
         }
         else
         {
-            if(getSelectionEnd() + 1 < getTraceFile()->Length())
+            auto length = getTraceFile()->Length();
+            if(getSelectionEnd() + 1 < length)
             {
                 if(event->modifiers() == Qt::ShiftModifier)
                 {
-                    visibleindex = getSelectionEnd() + 1;
-                    expandSelectionUpTo(visibleindex);
+                    auto caret = selectionCaret();
+                    if(caret + 1 < length)
+                    {
+                        visibleindex = caret + 1;
+                        setSelectionCaret(visibleindex);
+                    }
                 }
                 else
                 {
@@ -1170,6 +1181,43 @@ void TraceBrowser::keyPressEvent(QKeyEvent* event)
 
         emit selectionChanged(getInitialSelection());
     }
+    else if((key == Qt::Key_PageUp || key == Qt::Key_PageDown) && getTraceFile())
+    {
+        if(event->modifiers() == Qt::NoModifier || event->modifiers() == Qt::KeypadModifier || event->modifiers() == Qt::ShiftModifier)
+        {
+            auto setSelectionCaret = [this](duint caret)
+            {
+                auto anchor = getInitialSelection();
+                mSelection.fromIndex = qMin(anchor, caret);
+                mSelection.toIndex = qMax(anchor, caret);
+            };
+
+            verticalScrollBar()->triggerAction(key == Qt::Key_PageUp ? QAbstractSlider::SliderPageStepSub : QAbstractSlider::SliderPageStepAdd);
+
+            auto length = getTraceFile()->Length();
+            if(length == 0)
+                return;
+
+            visibleindex = getTableOffset();
+            if(key == Qt::Key_PageDown && getNbrOfLineToPrint() > 1)
+                visibleindex += getNbrOfLineToPrint() - 1;
+            if(visibleindex >= length)
+                visibleindex = length - 1;
+
+            if(event->modifiers() == Qt::ShiftModifier)
+                setSelectionCaret(visibleindex);
+            else
+                setSingleSelection(visibleindex);
+
+            mHistory.addVaToHistory(visibleindex);
+            updateViewport();
+            emit selectionChanged(getInitialSelection());
+        }
+        else
+        {
+            AbstractTableView::keyPressEvent(event);
+        }
+    }
     else
         AbstractTableView::keyPressEvent(event);
 }
@@ -1180,6 +1228,7 @@ void TraceBrowser::selectionChangedSlot(TRACEINDEX selection)
     {
         GuiDisasmAt(getTraceFile()->Address(selection), 0);
     }
+    accessibilitySelectionChanged();
 }
 
 void TraceBrowser::tokenizerConfigUpdatedSlot()
@@ -1210,22 +1259,22 @@ void TraceBrowser::setSingleSelection(duint index)
     mSelection.toIndex = index;
 }
 
-duint TraceBrowser::getInitialSelection()
+duint TraceBrowser::getInitialSelection() const
 {
     return mSelection.firstSelectedIndex;
 }
 
-duint TraceBrowser::getSelectionSize()
+duint TraceBrowser::getSelectionSize() const
 {
     return mSelection.toIndex - mSelection.fromIndex + 1;
 }
 
-duint TraceBrowser::getSelectionStart()
+duint TraceBrowser::getSelectionStart() const
 {
     return mSelection.fromIndex;
 }
 
-duint TraceBrowser::getSelectionEnd()
+duint TraceBrowser::getSelectionEnd() const
 {
     return mSelection.toIndex;
 }
@@ -1547,8 +1596,7 @@ void TraceBrowser::pushSelectionInto(bool copyBytes, QTextStream & stream, QText
         }
         else
         {
-            for(const auto & token : inst.tokens.tokens)
-                disassembly += token.text;
+            disassembly = inst.tokens.toString();
         }
         QString fullComment;
         QString comment;
@@ -1570,8 +1618,7 @@ void TraceBrowser::pushSelectionInto(bool copyBytes, QTextStream & stream, QText
         }
         else
         {
-            for(const auto & token : regTokens.tokens)
-                registersText += token.text;
+            registersText = regTokens.toString();
         }
 
         QString memoryText;
@@ -1588,8 +1635,7 @@ void TraceBrowser::pushSelectionInto(bool copyBytes, QTextStream & stream, QText
         }
         else
         {
-            for(const auto & token : memTokens.tokens)
-                memoryText += token.text;
+            memoryText = memTokens.toString();
         }
 
         stream << getTraceFile()->getIndexText(i) + " | " + address.leftJustified(addressLen, QChar(' '), true);
@@ -1960,4 +2006,13 @@ bool TraceBrowser::hightlightToken(const ZydisTokenizer::SingleToken & token)
     mHighlightToken = token;
     mHighlightingMode = false;
     return true;
+}
+
+int TraceBrowser::accessibilitySelectedRow() const
+{
+    int row = getInitialSelection() - getTableOffset();
+    if(row >= 0 && row < getViewableRowsCount())
+        return row;
+    else
+        return -1;
 }

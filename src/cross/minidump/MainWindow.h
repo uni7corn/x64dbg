@@ -8,6 +8,7 @@
 #include "MiniMemoryMap.h"
 #include "MiniDisassembly.h"
 #include "MiniHexDump.h"
+#include "MiniThreads.h"
 #include "REToolSync.h"
 
 QT_BEGIN_NAMESPACE
@@ -21,6 +22,7 @@ class MainWindow : public QMainWindow
 public:
     MainWindow(QWidget* parent = nullptr);
     ~MainWindow();
+    void loadFile(const QString & path);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -29,7 +31,6 @@ private slots:
     void on_actionLoad_DMP_triggered();
 
 private:
-    void loadFile(const QString & path);
     void setupNavigation();
     void setupWidgets();
     void setupToolSync();
@@ -41,6 +42,7 @@ private:
     MiniMemoryMap* mMemoryMap = nullptr;
     MiniHexDump* mHexDump = nullptr;
     MiniDisassembly* mDisassembly = nullptr;
+    MiniThreads* mThreads = nullptr;
     REToolSync* mToolSync = nullptr;
     Navigation* mNavigation = nullptr;
 };

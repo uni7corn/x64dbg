@@ -251,7 +251,7 @@ void TraceDump::printDumpAt(duint parVA, bool select, bool repaint, bool updateT
         reloadData();
 }
 
-void TraceDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText)
+void TraceDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText) const
 {
     if(col && !mDescriptor.at(col - 1).isData && mDescriptor.at(col - 1).itemCount) //print comments
     {
@@ -1180,7 +1180,13 @@ void TraceDump::binarySaveToFileSlot()
 void TraceDump::findPattern()
 {
     HexEditDialog hexEdit(this);
-    hexEdit.showEntireBlock(true);
+
+    // Setup find mode for trace dump - use current memory page range
+    duint rangeStart = mMemoryPage->getBase();
+    duint rangeEnd = rangeStart + mMemoryPage->getSize();
+    duint selectionStart = rvaToVa(getSelectionStart());
+    hexEdit.setupFindMode(rangeStart, rangeEnd, selectionStart, false);
+
     hexEdit.isDataCopiable(false);
     hexEdit.mHexEdit->setOverwriteMode(false);
     hexEdit.setWindowTitle(tr("Find Pattern..."));

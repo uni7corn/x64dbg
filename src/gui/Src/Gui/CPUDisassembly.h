@@ -91,6 +91,7 @@ public slots:
     void traceCoverageBitSlot();
     void traceCoverageByteSlot();
     void traceCoverageWordSlot();
+    void traceCoverageResetSlot();
     void traceCoverageDisableSlot();
     void traceCoverageToggleTraceRecordingSlot();
     void displayWarningSlot(QString title, QString text);
@@ -104,6 +105,8 @@ public slots:
     void copyTokenTextSlot();
     void copyTokenValueSlot();
     void downloadCurrentSymbolsSlot();
+    void setAddressColorSlot();
+    void clearAddressColorSlot();
 
 protected:
     void paintEvent(QPaintEvent* event) override;

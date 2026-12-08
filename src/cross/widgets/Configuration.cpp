@@ -113,6 +113,12 @@ Configuration::Configuration(const ConfigurationPalette & p) : QObject(), noMore
     defaultColors.insert("DisassemblyMnemonicBriefBackgroundColor", Qt::transparent);
     defaultColors.insert("DisassemblyFunctionColor", black);
     defaultColors.insert("DisassemblyLoopColor", black);
+    defaultColors.insert("AddressColor0", QColor("#C83232"));
+    defaultColors.insert("AddressColor1", QColor("#3CB43C"));
+    defaultColors.insert("AddressColor2", QColor("#3C78C8"));
+    defaultColors.insert("AddressColor3", QColor("#32BEC8"));
+    defaultColors.insert("AddressColor4", QColor("#C04C99"));
+    defaultColors.insert("AddressColor5", QColor("#C8B432"));
 
     defaultColors.insert("SideBarBackgroundColor", background);
     defaultColors.insert("SideBarCipLabelColor", white);
@@ -142,6 +148,9 @@ Configuration::Configuration(const ConfigurationPalette & p) : QObject(), noMore
     defaultColors.insert("RegistersHighlightReadColor", QColor("#00A000"));
     defaultColors.insert("RegistersHighlightWriteColor", QColor("#B00000"));
     defaultColors.insert("RegistersHighlightReadWriteColor", QColor("#808000"));
+
+    defaultColors.insert("TraceNewValueColor", QColor("#FF0000"));
+    defaultColors.insert("TraceNewValueBackgroundColor", Qt::transparent);
 
     defaultColors.insert("InstructionHighlightColor", white);
     defaultColors.insert("InstructionHighlightBackgroundColor", QColor("#CC0000"));
@@ -311,11 +320,15 @@ Configuration::Configuration(const ConfigurationPalette & p) : QObject(), noMore
     disassemblyBool.insert("PermanentHighlightingMode", false);
     disassemblyBool.insert("NoBranchDisasmPreview", false);
     disassemblyBool.insert("NoCurrentModuleText", false);
+    disassemblyBool.insert("UseRunTrace", false);
     defaultBools.insert("Disassembler", disassemblyBool);
 
     QMap<QString, bool> engineBool;
     engineBool.insert("ListAllPages", false);
     engineBool.insert("ShowSuspectedCallStack", false);
+    engineBool.insert("NoConsoleWindow", false);
+    engineBool.insert("DetachOnAttach", false);
+    engineBool.insert("UndecorateSymbolNames", true);
     defaultBools.insert("Engine", engineBool);
 
     QMap<QString, bool> miscBool;
@@ -333,6 +346,7 @@ Configuration::Configuration(const ConfigurationPalette & p) : QObject(), noMore
     guiBool.insert("ShowGraphRva", false);
     guiBool.insert("GraphZoomMode", true);
     guiBool.insert("ShowExitConfirmation", false);
+    guiBool.insert("ShowAttachConfirmation", true);
     guiBool.insert("DisableAutoComplete", false);
     guiBool.insert("CaseSensitiveAutoComplete", false);
     guiBool.insert("AutoRepeatOnEnter", false);
@@ -404,6 +418,11 @@ Configuration::Configuration(const ConfigurationPalette & p) : QObject(), noMore
     disasmUint.insert("0xPrefixValues", DisasmValueNotationNone);
     disasmUint.insert("MaxModuleSize", -1);
     defaultUints.insert("Disassembler", disasmUint);
+
+    QMap<QString, duint> colorsUint;
+    colorsUint.insert("AddressColorCount", 6);
+    colorsUint.insert("AddressColorAlpha", 60);
+    defaultUints.insert("Colors", colorsUint);
 
     QMap<QString, duint> tabOrderUint;
     int curTab = 0;
@@ -633,6 +652,7 @@ Configuration::Configuration(const ConfigurationPalette & p) : QObject(), noMore
     defaultShortcuts.insert("ActionCopyRva", Shortcut({tr("Actions"), tr("Copy RVA")}, ""));
     defaultShortcuts.insert("ActionCopySymbol", Shortcut({tr("Actions"), tr("Copy Symbol")}, "Ctrl+S"));
     defaultShortcuts.insert("ActionCopyLine", Shortcut({tr("Actions"), tr("Copy Line")}, ""));
+    defaultShortcuts.insert("ActionCopyDisassembly", Shortcut({tr("Actions"), tr("Copy Disassembly")}, ""));
     defaultShortcuts.insert("ActionLoadScript", Shortcut({tr("Actions"), tr("Load Script")}, "Ctrl+O"));
     defaultShortcuts.insert("ActionReloadScript", Shortcut({tr("Actions"), tr("Reload Script")}, "Ctrl+R"));
     defaultShortcuts.insert("ActionUnloadScript", Shortcut({tr("Actions"), tr("Unload Script")}, "Ctrl+U"));

@@ -33,14 +33,12 @@ struct SCRIPTBP
 struct LINEMAPENTRY
 {
     SCRIPTLINETYPE type;
-    char raw[256];
-    union
-    {
-        char command[256];
-        SCRIPTBRANCH branch;
-        char label[256];
-        char comment[256];
-    } u;
+    String raw;
+    // NOTE: one of these (former union)
+    String command;
+    SCRIPTBRANCH branch;
+    String label;
+    String comment;
 };
 
 struct SCRIPTFRAME
@@ -55,42 +53,118 @@ static std::vector<SCRIPTFRAME> scriptStack;
 static int scriptIp = 0;
 static int scriptIpOld = 0;
 static std::atomic<SCRIPTSTATE> scriptState;
-static std::atomic_bool bScriptAbort;
+static std::atomic<ScriptInterrupt> gScriptInterruptReason{ ScriptInterrupt::None };
+struct ScriptYieldContext
+{
+    std::atomic_bool active{ false };
+    std::atomic<ScriptCommandOutcome> pendingOutcome{ ScriptCommandOutcome::Continue };
+};
+static ScriptYieldContext gScriptYieldContext;
 static std::atomic_bool bScriptLogEnabled;
 static CMDRESULT scriptLastError = STATUS_ERROR;
 static bool bRunGui = false;
+static bool gScriptCreatedDebugSession = false; // observed false->true transition during script execution
 
-static SCRIPTBRANCHTYPE scriptGetBranchType(const char* text)
+static HANDLE scriptYieldedEvent()
 {
-    char newtext[MAX_SCRIPT_LINE_SIZE] = "";
-    strcpy_s(newtext, StringUtils::Trim(text).c_str());
-    if(!strstr(newtext, " "))
-        strcat_s(newtext, " ");
-    if(!strncmp(newtext, "jmp ", 4) || !strncmp(newtext, "goto ", 5))
+    static HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    return event;
+}
+
+static HANDLE scriptResumeEvent()
+{
+    static HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return event;
+}
+
+static bool scriptIsAbortReason(ScriptInterrupt reason)
+{
+    switch(reason)
+    {
+    case ScriptInterrupt::AbortUser:
+    case ScriptInterrupt::AbortAssertion:
+    case ScriptInterrupt::AbortShutdown:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void scriptResetInterruptState()
+{
+    gScriptInterruptReason = ScriptInterrupt::None;
+    gScriptYieldContext.active = false;
+    gScriptYieldContext.pendingOutcome = ScriptCommandOutcome::Continue;
+    ResetEvent(scriptYieldedEvent());
+    ResetEvent(scriptResumeEvent());
+}
+
+static void scriptMergeYieldCommandOutcome(ScriptCommandOutcome outcome)
+{
+    auto current = gScriptYieldContext.pendingOutcome.load();
+    while(current < outcome && !gScriptYieldContext.pendingOutcome.compare_exchange_weak(current, outcome))
+    {
+    }
+}
+
+static void scriptUpdateDebugSessionOwnership(bool wasDebugging, bool isDebugging)
+{
+    if(!wasDebugging && isDebugging)
+        gScriptCreatedDebugSession = true;
+    else if(wasDebugging && !isDebugging && gScriptCreatedDebugSession)
+        gScriptCreatedDebugSession = false;
+}
+
+static bool scriptHandleInterrupt()
+{
+    while(true)
+    {
+        auto reason = gScriptInterruptReason.load();
+        if(reason == ScriptInterrupt::None)
+            return false;
+        if(reason == ScriptInterrupt::YieldDebugEvent)
+        {
+            gScriptYieldContext.active = true;
+            SetEvent(scriptYieldedEvent());
+            while(gScriptInterruptReason.load() == ScriptInterrupt::YieldDebugEvent)
+                WaitForSingleObject(scriptResumeEvent(), 100);
+            gScriptYieldContext.active = false;
+            continue;
+        }
+        return scriptIsAbortReason(reason);
+    }
+}
+
+static SCRIPTBRANCHTYPE scriptGetBranchType(const String & text)
+{
+    String newtext = StringUtils::Trim(text);
+    if(newtext.find(" ") == std::string::npos)
+        newtext += " ";
+    if(StringUtils::StartsWith(newtext, "jmp ") || StringUtils::StartsWith(newtext, "goto "))
         return scriptjmp;
-    else if(!strncmp(newtext, "jbe ", 4) || !strncmp(newtext, "ifbe ", 5) || !strncmp(newtext, "ifbeq ", 6) || !strncmp(newtext, "jle ", 4) || !strncmp(newtext, "ifle ", 5) || !strncmp(newtext, "ifleq ", 6))
+    else if(StringUtils::StartsWith(newtext, "jbe ") || StringUtils::StartsWith(newtext, "ifbe ") || StringUtils::StartsWith(newtext, "ifbeq ") || StringUtils::StartsWith(newtext, "jle ") || StringUtils::StartsWith(newtext, "ifle ") || StringUtils::StartsWith(newtext, "ifleq "))
         return scriptjbejle;
-    else if(!strncmp(newtext, "jae ", 4) || !strncmp(newtext, "ifae ", 5) || !strncmp(newtext, "ifaeq ", 6) || !strncmp(newtext, "jge ", 4) || !strncmp(newtext, "ifge ", 5) || !strncmp(newtext, "ifgeq ", 6))
+    else if(StringUtils::StartsWith(newtext, "jae ") || StringUtils::StartsWith(newtext, "ifae ") || StringUtils::StartsWith(newtext, "ifaeq ") || StringUtils::StartsWith(newtext, "jge ") || StringUtils::StartsWith(newtext, "ifge ") || StringUtils::StartsWith(newtext, "ifgeq "))
         return scriptjaejge;
-    else if(!strncmp(newtext, "jne ", 4) || !strncmp(newtext, "ifne ", 5) || !strncmp(newtext, "ifneq ", 6) || !strncmp(newtext, "jnz ", 4) || !strncmp(newtext, "ifnz ", 5))
+    else if(StringUtils::StartsWith(newtext, "jne ") || StringUtils::StartsWith(newtext, "ifne ") || StringUtils::StartsWith(newtext, "ifneq ") || StringUtils::StartsWith(newtext, "jnz ") || StringUtils::StartsWith(newtext, "ifnz "))
         return scriptjnejnz;
-    else if(!strncmp(newtext, "je ", 3)  || !strncmp(newtext, "ife ", 4) || !strncmp(newtext, "ifeq ", 5) || !strncmp(newtext, "jz ", 3) || !strncmp(newtext, "ifz ", 4))
+    else if(StringUtils::StartsWith(newtext, "je ")  || StringUtils::StartsWith(newtext, "ife ") || StringUtils::StartsWith(newtext, "ifeq ") || StringUtils::StartsWith(newtext, "jz ") || StringUtils::StartsWith(newtext, "ifz "))
         return scriptjejz;
-    else if(!strncmp(newtext, "jb ", 3) || !strncmp(newtext, "ifb ", 4) || !strncmp(newtext, "jl ", 3) || !strncmp(newtext, "ifl ", 4))
+    else if(StringUtils::StartsWith(newtext, "jb ") || StringUtils::StartsWith(newtext, "ifb ") || StringUtils::StartsWith(newtext, "jl ") || StringUtils::StartsWith(newtext, "ifl "))
         return scriptjbjl;
-    else if(!strncmp(newtext, "ja ", 3) || !strncmp(newtext, "ifa ", 4) || !strncmp(newtext, "jg ", 3) || !strncmp(newtext, "ifg ", 4))
+    else if(StringUtils::StartsWith(newtext, "ja ") || StringUtils::StartsWith(newtext, "ifa ") || StringUtils::StartsWith(newtext, "jg ") || StringUtils::StartsWith(newtext, "ifg "))
         return scriptjajg;
-    else if(!strncmp(newtext, "call ", 5))
+    else if(StringUtils::StartsWith(newtext, "call "))
         return scriptcall;
     return scriptnobranch;
 }
 
-static int scriptLabelFind(const char* labelname)
+static int scriptLabelFind(const String & labelname)
 {
     SHARED_ACQUIRE(LockScriptLineMap);
     int linecount = (int)scriptLineMap.size();
     for(int i = 0; i < linecount; i++)
-        if(scriptLineMap.at(i).type == linelabel && !strcmp(scriptLineMap.at(i).u.label, labelname))
+        if(scriptLineMap.at(i).type == linelabel && (scriptLineMap.at(i).label == labelname))
             return i + 1;
     return 0;
 }
@@ -106,23 +180,17 @@ static int scriptNextIp(int fromIp) //internal step routine
     int maxIp = (int)scriptLineMap.size(); //maximum ip
     if(fromIp >= maxIp) //script end
         return fromIp;
-    while(isEmptyLine(scriptLineMap.at(fromIp).type) && fromIp < maxIp) //skip empty lines
+    while((fromIp < maxIp) && isEmptyLine(scriptLineMap.at(fromIp).type)) //skip empty lines
         fromIp++;
     fromIp++;
     return fromIp;
 }
 
-static bool scriptIsInternalCommand(const char* text, const char* cmd)
+static bool scriptIsInternalCommand(const String & text, const String & cmd)
 {
-    int len = (int)strlen(text);
-    int cmdlen = (int)strlen(cmd);
-    if(cmdlen > len)
+    if(cmd.length() > text.length())
         return false;
-    if(cmdlen == len)
-        return scmp(text, cmd);
-    if(text[cmdlen] == ' ')
-        return _strnicmp(text, cmd, cmdlen) == 0;
-    return false;
+    return StringUtils::CaseInsensitiveEqual()(text.substr(0, cmd.length()), cmd);
 }
 
 static void scriptError(int line, const char* error, bool gui)
@@ -142,69 +210,57 @@ static bool scriptCreateLineMap(const char* filename, bool gui)
         return false;
     }
     auto len = filedata.length();
-    char temp[256] = "";
+    String temp;
     LINEMAPENTRY entry = {};
     scriptLineMap.clear();
-    for(size_t i = 0, j = 0; i < len; i++) //make raw line map
+    for(size_t i = 0; i < len; i++) //make raw line map
     {
-        if(filedata[i] == '\r' && filedata[i + 1] == '\n') //windows file
+        if(filedata[i] == '\r' && ((i + 1) < len) && filedata[i + 1] == '\n') //windows file
         {
             entry = {};
-            int add = 0;
-            while(isspace(temp[add]))
-                add++;
-            strcpy_s(entry.raw, temp + add);
-            *temp = 0;
-            j = 0;
+            entry.raw = StringUtils::Trim(temp);
+            temp = "";
             i++;
             scriptLineMap.push_back(entry);
         }
         else if(filedata[i] == '\n') //other file
         {
             entry = {};
-            int add = 0;
-            while(isspace(temp[add]))
-                add++;
-            strcpy_s(entry.raw, temp + add);
-            *temp = 0;
-            j = 0;
-            scriptLineMap.push_back(entry);
-        }
-        else if(j >= 254)
-        {
-            entry = {};
-            int add = 0;
-            while(isspace(temp[add]))
-                add++;
-            strcpy_s(entry.raw, temp + add);
-            *temp = 0;
-            j = 0;
+            entry.raw = StringUtils::Trim(temp);
+            temp = "";
             scriptLineMap.push_back(entry);
         }
         else
-            j += sprintf_s(temp + j, sizeof(temp) - j, "%c", filedata[i]);
+        {
+            temp += filedata[i];
+        }
     }
-    if(*temp)
+
+    temp = StringUtils::Trim(temp);
+
+    if(temp.length())
     {
         entry = {};
-        strcpy_s(entry.raw, temp);
+        entry.raw = temp;
         scriptLineMap.push_back(entry);
     }
+
     int linemapsize = (int)scriptLineMap.size();
-    while(linemapsize && !*scriptLineMap.at(linemapsize - 1).raw) //remove empty lines from the end
+    while(linemapsize && scriptLineMap.at(linemapsize - 1).raw.length() == 0) //remove empty lines from the end
     {
         linemapsize--;
         scriptLineMap.pop_back();
     }
+
     for(int i = 0; i < linemapsize; i++)
     {
         LINEMAPENTRY cur = scriptLineMap.at(i);
 
         //temp. remove comments from the raw line
-        char line_comment[256] = "";
-        char* comment = nullptr;
+        String line_comment;
+        String comment;
         {
-            auto len = strlen(cur.raw);
+            auto len = cur.raw.length();
             auto inquote = false;
             auto inescape = false;
             for(size_t i = 0; i < len; i++)
@@ -225,49 +281,33 @@ static bool scriptCreateLineMap(const char* filename, bool gui)
                 }
                 if(!inquote && ch == '/' && i + 1 < len && cur.raw[i + 1] == '/')
                 {
-                    comment = cur.raw + i;
+                    comment = cur.raw.substr(i);
                     break;
                 }
             }
         }
 
-        if(comment && comment != cur.raw) //only when the line doesn't start with a comment
+        if(comment.length() && comment != cur.raw) //only when the line doesn't start with a comment
         {
-            if(*(comment - 1) == ' ') //space before comment
-            {
-                strcpy_s(line_comment, comment);
-                *(comment - 1) = '\0';
-            }
-            else //no space before comment
-            {
-                strcpy_s(line_comment, comment);
-                *comment = 0;
-            }
+            line_comment = comment;
+            //Remove the comment from the raw string
+            cur.raw = StringUtils::Trim(cur.raw.substr(0, cur.raw.length() - line_comment.length()));
         }
 
-        int rawlen = (int)strlen(cur.raw);
-        while((rawlen > 0) && isspace(cur.raw[rawlen - 1]))  //Trim trailing whitespace
-        {
-            rawlen--;
-        }
-        cur.raw[rawlen] = '\0'; //// Truncate the string by setting a new null terminator
-        if(!rawlen) //empty
+        if(cur.raw.length() == 0) //empty
         {
             cur.type = lineempty;
         }
-        else if(!strncmp(cur.raw, "//", 2) || *cur.raw == ';') //comment
+        else if(StringUtils::StartsWith(cur.raw, "//") || StringUtils::StartsWith(cur.raw, ";")) //comment
         {
             cur.type = linecomment;
-            strcpy_s(cur.u.comment, cur.raw);
+            cur.comment = cur.raw;
         }
-        else if(cur.raw[rawlen - 1] == ':') //label
+        else if(StringUtils::EndsWith(cur.raw, ":")) //label
         {
             cur.type = linelabel;
-            sprintf_s(cur.u.label, "l %.*s", rawlen - 1, cur.raw); //create a fake command for formatting
-            strcpy_s(cur.u.label, StringUtils::Trim(cur.u.label).c_str());
-            strcpy_s(temp, cur.u.label + 2);
-            strcpy_s(cur.u.label, temp); //remove fake command
-            if(!*cur.u.label || !strcmp(cur.u.label, "\"\"")) //no label text
+            cur.label = StringUtils::Trim(cur.raw.substr(0, cur.raw.length() - 1)); //remove colon
+            if((cur.label.length() == 0) || (cur.label == "\"\"")) //no label text
             {
                 char message[256] = "";
                 sprintf_s(message, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Empty label detected on line %d!")), i + 1);
@@ -275,11 +315,11 @@ static bool scriptCreateLineMap(const char* filename, bool gui)
                 scriptLineMap.clear();
                 return false;
             }
-            int foundlabel = scriptLabelFind(cur.u.label);
+            int foundlabel = scriptLabelFind(cur.label);
             if(foundlabel) //label defined twice
             {
                 char message[256] = "";
-                sprintf_s(message, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Duplicate label \"%s\" detected on lines %d and %d!")), cur.u.label, foundlabel, i + 1);
+                sprintf_s(message, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Duplicate label \"%s\" detected on lines %d and %d!")), cur.label.c_str(), foundlabel, i + 1);
                 scriptError(0, message, gui);
                 scriptLineMap.clear();
                 return false;
@@ -288,26 +328,25 @@ static bool scriptCreateLineMap(const char* filename, bool gui)
         else if(scriptGetBranchType(cur.raw) != scriptnobranch) //branch
         {
             cur.type = linebranch;
-            cur.u.branch.type = scriptGetBranchType(cur.raw);
-            char newraw[MAX_SCRIPT_LINE_SIZE] = "";
-            strcpy_s(newraw, StringUtils::Trim(cur.raw).c_str());
-            int rlen = (int)strlen(newraw);
+            cur.branch.type = scriptGetBranchType(cur.raw);
+            int rlen = cur.raw.length();
             for(int j = 0; j < rlen; j++)
-                if(newraw[j] == ' ')
+                if(cur.raw[j] == ' ')
                 {
-                    strcpy_s(cur.u.branch.branchlabel, newraw + j + 1);
+                    String labelname = StringUtils::Trim(cur.raw.substr(j));
+                    strcpy_s(cur.branch.branchlabel, labelname.c_str());
                     break;
                 }
         }
         else
         {
             cur.type = linecommand;
-            strcpy_s(cur.u.command, cur.raw);
+            cur.command = cur.raw;
         }
 
         //append the comment to the raw line again
-        if(*line_comment)
-            sprintf_s(cur.raw + rawlen, sizeof(cur.raw) - rawlen, "\1%s", line_comment);
+        if(line_comment.length())
+            cur.raw += "\1" + line_comment;
         scriptLineMap.at(i) = cur;
     }
     linemapsize = (int)scriptLineMap.size();
@@ -316,17 +355,17 @@ static bool scriptCreateLineMap(const char* filename, bool gui)
         auto & currentLine = scriptLineMap.at(i);
         if(currentLine.type == linebranch) //invalid branch label
         {
-            int labelline = scriptLabelFind(currentLine.u.branch.branchlabel);
+            int labelline = scriptLabelFind(currentLine.branch.branchlabel);
             if(!labelline) //invalid branch label
             {
                 char message[256] = "";
-                sprintf_s(message, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Invalid branch label \"%s\" detected on line %d!")), currentLine.u.branch.branchlabel, i + 1);
+                sprintf_s(message, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Invalid branch label \"%s\" detected on line %d!")), currentLine.branch.branchlabel, i + 1);
                 scriptError(0, message, gui);
                 scriptLineMap.clear();
                 return false;
             }
             else //set the branch destination line
-                currentLine.u.branch.dest = scriptNextIp(labelline);
+                currentLine.branch.dest = scriptNextIp(labelline);
         }
     }
     // append a ret instruction at the end of the script when appropriate
@@ -334,16 +373,16 @@ static bool scriptCreateLineMap(const char* filename, bool gui)
     {
         entry = {};
         entry.type = linecommand;
-        strcpy_s(entry.raw, "ret");
-        strcpy_s(entry.u.command, "ret");
+        entry.raw = "ret";
+        entry.command = "ret";
 
         const auto & lastline = scriptLineMap.back();
         switch(lastline.type)
         {
         case linecommand:
-            if(scriptIsInternalCommand(lastline.u.command, "ret")
-                    || scriptIsInternalCommand(lastline.u.command, "invalid")
-                    || scriptIsInternalCommand(lastline.u.command, "error"))
+            if(scriptIsInternalCommand(lastline.command, "ret")
+                    || scriptIsInternalCommand(lastline.command, "invalid")
+                    || scriptIsInternalCommand(lastline.command, "error"))
             {
                 // there is already a terminating command at the end of the script
             }
@@ -354,7 +393,7 @@ static bool scriptCreateLineMap(const char* filename, bool gui)
             break;
         case linebranch:
             // an unconditional branch at the end of the script can only go back
-            if(lastline.u.branch.type == scriptjmp)
+            if(lastline.branch.type == scriptjmp)
                 break;
         // fallthough to append the ret
         case linelabel:
@@ -499,7 +538,7 @@ static CMDRESULT scriptInternalCmdExec(const char* cmd, bool gui, SCRIPTSTATE st
         {
             String cmdStr = cmd;
             auto branchlabel = StringUtils::Trim(cmdStr.substr(cmdStr.find(' ')));
-            auto labelIp = scriptLabelFind(branchlabel.c_str());
+            auto labelIp = scriptLabelFind(branchlabel);
             if(!labelIp)
             {
                 char message[256] = "";
@@ -517,15 +556,27 @@ static CMDRESULT scriptInternalCmdExec(const char* cmd, bool gui, SCRIPTSTATE st
             return state == SCRIPT_STEPPING ? STATUS_PAUSE : STATUS_CONTINUE_BRANCH;
         }
     }
+    auto debuggingBefore = DbgIsDebugging();
     auto res = cmddirectexec(cmd);
     // Wait for the debuggee to pause
-    while(bIsDebugging && dbgisrunning() && !bScriptAbort)
+    while(bIsDebugging && dbgisrunning())
     {
+        if(scriptHandleInterrupt())
+        {
+            bScriptLogEnabled = false;
+            return STATUS_ERROR;
+        }
         Sleep(1);
     }
+    auto debuggingAfter = DbgIsDebugging();
+    scriptUpdateDebugSessionOwnership(debuggingBefore, debuggingAfter);
     bScriptLogEnabled = false;
-    if(!res)
+    auto yieldOutcome = gScriptYieldContext.pendingOutcome.exchange(ScriptCommandOutcome::Continue);
+    const auto shouldCheckInterrupt = !gScriptYieldContext.active.load();
+    if((shouldCheckInterrupt && scriptHandleInterrupt()) || yieldOutcome == ScriptCommandOutcome::Abort || !res)
         return STATUS_ERROR;
+    if(yieldOutcome == ScriptCommandOutcome::Pause)
+        return STATUS_PAUSE;
     return state == SCRIPT_RUNNING ? STATUS_CONTINUE : STATUS_PAUSE;
 }
 
@@ -540,7 +591,7 @@ static bool scriptInternalCmd(bool gui, SCRIPTSTATE state)
     scriptIp = scriptNextIp(scriptIp);
     if(cur.type == linecommand)
     {
-        scriptLastError = scriptInternalCmdExec(cur.u.command, gui, state);
+        scriptLastError = scriptInternalCmdExec(cur.command.c_str(), gui, state);
         switch(scriptLastError)
         {
         case STATUS_CONTINUE:
@@ -559,11 +610,11 @@ static bool scriptInternalCmd(bool gui, SCRIPTSTATE state)
     }
     else if(cur.type == linebranch)
     {
-        if(scriptBranchTaken(cur.u.branch.type))
+        if(scriptBranchTaken(cur.branch.type))
         {
-            if(cur.u.branch.type == scriptcall) //calls have a special meaning
+            if(cur.branch.type == scriptcall) //calls have a special meaning
                 scriptStack.push_back({scriptIp, state});
-            scriptIp = scriptLabelFind(cur.u.branch.branchlabel);
+            scriptIp = scriptLabelFind(cur.branch.branchlabel);
             scriptIp = scriptNextIp(scriptIp); //go to the first command after the label
         }
     }
@@ -598,15 +649,17 @@ static bool scriptRun(int destline, bool gui)
         if(!scriptInternalBpGet(destline)) //no breakpoint set
             scriptInternalBpToggle(destline);
     }
-    bScriptAbort = false;
+    scriptResetInterruptState();
     if(scriptIp)
         scriptIp--;
     scriptIp = scriptNextIp(scriptIp);
     bool bContinue = true;
     bool bIgnoreTimeout = settingboolget("Engine", "NoScriptTimeout", false);
     auto start = GetTickCount();
-    while(bContinue && !bScriptAbort) //run loop
+    while(bContinue) //run loop
     {
+        if(scriptHandleInterrupt())
+            break;
         bContinue = scriptInternalCmd(gui, SCRIPT_RUNNING);
         if(scriptInternalBpGet(scriptIp)) //breakpoint=stop run loop
             bContinue = false;
@@ -623,13 +676,17 @@ static bool scriptRun(int destline, bool gui)
             }
         }
     }
+    auto interruptReason = gScriptInterruptReason.load();
     scriptState = SCRIPT_PAUSED; // set the script state to paused
     // re-enable GUI updates when appropriate
     if(disabledGuiUpdates)
         GuiUpdateEnable(true);
     GuiScriptSetIp(scriptIp);
+    scriptResetInterruptState();
     // the script fully executed (which means scriptIp is reset to the first line), without any errors
-    return scriptIp == scriptNextIp(0) && (scriptLastError == STATUS_EXIT || scriptLastError == STATUS_CONTINUE || scriptLastError == STATUS_CONTINUE_BRANCH);
+    return !scriptIsAbortReason(interruptReason)
+           && scriptIp == scriptNextIp(0)
+           && (scriptLastError == STATUS_EXIT || scriptLastError == STATUS_CONTINUE || scriptLastError == STATUS_CONTINUE_BRANCH);
 }
 
 static bool scriptLoad(const char* filename, bool gui)
@@ -642,13 +699,14 @@ static bool scriptLoad(const char* filename, bool gui)
     scriptIpOld = 0;
     scriptBpList.clear();
     scriptStack.clear();
-    bScriptAbort = false;
+    gScriptCreatedDebugSession = false;
+    scriptResetInterruptState();
     if(!scriptCreateLineMap(filename, gui))
         return false; // Script load failed
     int lines = (int)scriptLineMap.size();
     auto script = (const char**)BridgeAlloc(lines * sizeof(const char*));
     for(int i = 0; i < lines; i++) //add script lines
-        script[i] = scriptLineMap.at(i).raw;
+        script[i] = scriptLineMap.at(i).raw.c_str();
     GuiScriptAdd(lines, script);
     scriptIp = scriptNextIp(0);
     GuiScriptSetIp(scriptIp);
@@ -675,7 +733,8 @@ void ScriptUnloadAwait()
         scriptStack.clear();
         scriptIp = 0;
         scriptIpOld = 0;
-        bScriptAbort = false;
+        gScriptCreatedDebugSession = false;
+        scriptResetInterruptState();
     });
 }
 
@@ -701,10 +760,12 @@ void ScriptStepAsync(bool gui)
     {
         if(scriptState == SCRIPT_PAUSED)  // only step when the script is paused
         {
+            scriptResetInterruptState();
             scriptState = SCRIPT_STEPPING;
             bRunGui = gui;
             scriptInternalCmd(gui, SCRIPT_STEPPING);
             scriptState = SCRIPT_PAUSED;
+            scriptResetInterruptState();
             GuiScriptSetIp(scriptIp);
         }
     });
@@ -747,35 +808,60 @@ bool ScriptBpToggleLocked(int line)
     return true;
 }
 
-bool ScriptCmdExecAwait(const char* command, bool gui, const SCRIPTSTATE* abortState)
+static ScriptCommandOutcome scriptExecCommand(const char* command, bool gui, SCRIPTSTATE state)
+{
+    scriptIpOld = scriptIp;
+    scriptLastError = scriptInternalCmdExec(command, gui, state);
+    switch(scriptLastError)
+    {
+    case STATUS_ERROR:
+        return ScriptCommandOutcome::Abort;
+    case STATUS_PAUSE:
+        return ScriptCommandOutcome::Pause;
+    case STATUS_EXIT:
+    case STATUS_CONTINUE:
+        break;
+    case STATUS_CONTINUE_BRANCH:
+        // If the user executes `scriptcmd call xxx`, start running.
+        if(state == SCRIPT_PAUSED)
+            ScriptRunAsync(scriptIp, gui);
+        break;
+    }
+    return ScriptCommandOutcome::Continue;
+}
+
+ScriptCommandOutcome ScriptCmdExecAwait(const char* command, bool gui, const SCRIPTSTATE* interruptState)
 {
     // Capture the current script now, because this function might be called
-    // through 'dbgcmdexecdirect("scriptcmd")' from a breakpoint command.
+    // through a breakpoint command or dbgcmdexecdirect("scriptcmd") from a plugin callback.
     // If we did not capture the script state it will be reset by the queue.
     // NOTE: Relevant if you step over 'erun' and a breakpoint with 'scriptcmd' is hit.
-    auto state = abortState != nullptr ? *abortState : scriptState.load();
+    auto state = interruptState != nullptr ? *interruptState : scriptState.load();
+    if(gScriptYieldContext.active.load() || gScriptInterruptReason.load() == ScriptInterrupt::YieldDebugEvent)
+    {
+        // Wait for the script thread to transition to the active yield state
+        while(!gScriptYieldContext.active.load() && gScriptInterruptReason.load() == ScriptInterrupt::YieldDebugEvent)
+        {
+            WaitForSingleObject(scriptYieldedEvent(), 10);
+        }
+
+        // Execute directly if the script thread successfully yielded
+        if(gScriptYieldContext.active.load())
+        {
+            auto outcome = scriptExecCommand(command, gui, state);
+            scriptMergeYieldCommandOutcome(outcome);
+            return outcome;
+        }
+    }
     return scriptQueue.await([command, state, gui]()
     {
-        scriptIpOld = scriptIp;
-        scriptLastError = scriptInternalCmdExec(command, gui, state);
-        switch(scriptLastError)
-        {
-        case STATUS_ERROR:
-            return false;
-        case STATUS_EXIT:
-        case STATUS_PAUSE:
-        case STATUS_CONTINUE:
-            break;
-        case STATUS_CONTINUE_BRANCH:
-            // If the user executes `scriptcmd call xxx`, start running.
-            if(state == SCRIPT_PAUSED)
-            {
-                ScriptRunAsync(scriptIp, gui);
-            }
-            break;
-        }
-        return true;
+        return scriptExecCommand(command, gui, state);
     });
+}
+
+bool ScriptIsExecutingCommand()
+{
+    return scriptQueue.on_worker_thread();
 }
 
 void ScriptSetIpAwait(int line)
@@ -790,18 +876,46 @@ void ScriptSetIpAwait(int line)
     });
 }
 
-SCRIPTABORTSTATE ScriptAbortAwait()
+ScriptInterruptState ScriptInterruptAwait(ScriptInterrupt reason)
 {
     auto state = scriptState.load();
-    if(state != SCRIPT_PAUSED)
+    if(state == SCRIPT_PAUSED)
+        return { state, bRunGui };
+
+    if(reason == ScriptInterrupt::YieldDebugEvent)
     {
-        bScriptAbort = true;
+        gScriptInterruptReason = reason;
+        ResetEvent(scriptYieldedEvent());
+        ResetEvent(scriptResumeEvent());
+        while(!gScriptYieldContext.active.load())
+        {
+            WaitForSingleObject(scriptYieldedEvent(), 100);
+
+            if(gScriptInterruptReason.load() != ScriptInterrupt::YieldDebugEvent)
+                break;
+
+            GuiProcessEvents();
+        }
+    }
+    else
+    {
+        gScriptInterruptReason = reason;
+        SetEvent(scriptResumeEvent());
         scriptQueue.await([]()
         {
             // Empty lambda just to wait for queue completion
         });
     }
     return { state, bRunGui };
+}
+
+void ScriptResume()
+{
+    if(gScriptInterruptReason.load() != ScriptInterrupt::YieldDebugEvent)
+        return;
+    gScriptInterruptReason = ScriptInterrupt::None;
+    SetEvent(scriptResumeEvent());
+    SetEvent(scriptYieldedEvent());
 }
 
 SCRIPTLINETYPE ScriptGetLineTypeLocked(int line)
@@ -819,7 +933,7 @@ bool ScriptGetBranchInfoLocked(int line, SCRIPTBRANCH* info)
         return false;
     if(scriptLineMap.at(line - 1).type != linebranch) //no branch
         return false;
-    memcpy(info, &scriptLineMap.at(line - 1).u.branch, sizeof(SCRIPTBRANCH));
+    memcpy(info, &scriptLineMap.at(line - 1).branch, sizeof(SCRIPTBRANCH));
     return true;
 }
 

@@ -19,6 +19,7 @@ static wchar_t szIniFile[MAX_PATH] = L"";
 static CRITICAL_SECTION csIni;
 static CRITICAL_SECTION csTranslate;
 static bool bDisableGUIUpdate;
+static bool bIsHeadless;
 
 #define CHECK_GUI_UPDATE_DISABLED \
     if (bDisableGUIUpdate) \
@@ -114,11 +115,15 @@ static const wchar_t* InitializeUserDirectory(HINSTANCE hMainModule, const wchar
         auto hFile = CreateFileW(szFolderRedirect, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         if(hFile != INVALID_HANDLE_VALUE)
         {
-            auto size = GetFileSize(hFile, nullptr);
-            userDirUtf8.resize(size + 1);
-            DWORD read = 0;
-            if(!ReadFile(hFile, userDirUtf8.data(), size, &read, nullptr))
-                userDirUtf8.clear();
+            LARGE_INTEGER fileSizeLI;
+            if(GetFileSizeEx(hFile, &fileSizeLI) && fileSizeLI.QuadPart > 0 && fileSizeLI.QuadPart < MAXDWORD)
+            {
+                DWORD size = (DWORD)fileSizeLI.QuadPart;
+                userDirUtf8.resize(size + 1);
+                DWORD read = 0;
+                if(!ReadFile(hFile, userDirUtf8.data(), size, &read, nullptr))
+                    userDirUtf8.clear();
+            }
             CloseHandle(hFile);
             userDirUtf16 = Utf8ToUtf16(userDirUtf8.data());
         }
@@ -164,6 +169,7 @@ BRIDGE_IMPEXP const wchar_t* BridgeInit(BRIDGE_CONFIG* config)
     //Initialize critial section
     InitializeCriticalSection(&csIni);
     InitializeCriticalSection(&csTranslate);
+    bIsHeadless = config->hGuiModule != nullptr;
 
     // Signature checking functions
     auto hMainModule = GetModuleHandleW(nullptr);
@@ -192,7 +198,8 @@ BRIDGE_IMPEXP const wchar_t* BridgeInit(BRIDGE_CONFIG* config)
         default:
             return L"TitanEngine.dll";
         }
-    }();
+    }
+    ();
 
     auto loadIfExists = [&](const wchar_t* szDll)
     {
@@ -227,7 +234,8 @@ BRIDGE_IMPEXP const wchar_t* BridgeInit(BRIDGE_CONFIG* config)
     LOADEXPORT(_dbg_encodetypeset);
     LOADEXPORT(_dbg_bpgettypeat);
     LOADEXPORT(_dbg_getregdump);
-    LOADEXPORT(_dbg_valtostring);
+    LOADEXPORT(_dbg_valsetbuffer);
+    LOADEXPORT(_dbg_valsetscalar);
     LOADEXPORT(_dbg_memisvalidreadptr);
     LOADEXPORT(_dbg_getbplist);
     LOADEXPORT(_dbg_dbgcmddirectexec);
@@ -275,12 +283,12 @@ BRIDGE_IMPEXP const wchar_t* BridgeInit(BRIDGE_CONFIG* config)
     return nullptr;
 }
 
-BRIDGE_IMPEXP HMODULE WINAPI BridgeLoadLibraryCheckedW(const wchar_t* szDll, bool allowFailure)
+BRIDGE_IMPEXP HMODULE BridgeLoadLibraryCheckedW(const wchar_t* szDll, bool allowFailure)
 {
     return pLoadLibraryCheckedW(szDll, allowFailure);
 }
 
-BRIDGE_IMPEXP HMODULE WINAPI BridgeLoadLibraryCheckedA(const char* szDll, bool allowFailure)
+BRIDGE_IMPEXP HMODULE BridgeLoadLibraryCheckedA(const char* szDll, bool allowFailure)
 {
     return pLoadLibraryCheckedA(szDll, allowFailure);
 }
@@ -297,6 +305,11 @@ BRIDGE_IMPEXP const wchar_t* BridgeStart()
     DeleteCriticalSection(&csIni);
     DeleteCriticalSection(&csTranslate);
     return nullptr;
+}
+
+BRIDGE_IMPEXP bool BridgeIsHeadless()
+{
+    return bIsHeadless;
 }
 
 BRIDGE_IMPEXP void* BridgeAlloc(size_t size)
@@ -404,9 +417,10 @@ BRIDGE_IMPEXP bool BridgeSettingRead(int* errorLine)
     HANDLE hFile = CreateFileW(szIniFile, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if(hFile != INVALID_HANDLE_VALUE)
     {
-        DWORD fileSize = GetFileSize(hFile, nullptr);
-        if(fileSize)
+        LARGE_INTEGER fileSizeLI;
+        if(GetFileSizeEx(hFile, &fileSizeLI) && fileSizeLI.QuadPart > 0 && fileSizeLI.QuadPart < MAXDWORD)
         {
+            DWORD fileSize = (DWORD)fileSizeLI.QuadPart;
             unsigned char utf8bom[] = { 0xEF, 0xBB, 0xBF };
             char* fileData = (char*)BridgeAlloc(sizeof(utf8bom) + fileSize + 1);
             DWORD read = 0;
@@ -655,6 +669,35 @@ BRIDGE_IMPEXP bool DbgSetCommentAt(duint addr, const char* text)
 BRIDGE_IMPEXP void DbgClearCommentRange(duint start, duint end)
 {
     _dbg_sendmessage(DBG_DELETE_COMMENT_RANGE, (void*)start, (void*)end);
+}
+
+BRIDGE_IMPEXP bool DbgGetAddressColorAt(duint addr, unsigned int* color)
+{
+    if(!color || !addr)
+        return false;
+    BRIDGE_ADDRINFO info;
+    memset(&info, 0, sizeof(info));
+    info.flags = flagaddresscolor;
+    if(!_dbg_addrinfoget(addr, SEG_DEFAULT, &info))
+        return false;
+    *color = info.color;
+    return true;
+}
+
+BRIDGE_IMPEXP bool DbgSetAddressColorRange(duint start, duint end, unsigned int color)
+{
+    if(!start || start > end)
+        return false;
+    ADDRESSCOLOR_RANGE info;
+    info.start = start;
+    info.end = end;
+    info.color = color;
+    return !!_dbg_sendmessage(DBG_SET_ADDRESSCOLOR_RANGE, &info, nullptr);
+}
+
+BRIDGE_IMPEXP void DbgDelAddressColorRange(duint start, duint end)
+{
+    _dbg_sendmessage(DBG_DELETE_ADDRESSCOLOR_RANGE, (void*)start, (void*)end);
 }
 
 // FIXME required size of arg _text_?
@@ -972,9 +1015,20 @@ BRIDGE_IMPEXP bool DbgGetRegDumpEx(REGDUMP_AVX512* regdump, size_t size)
 }
 
 // FIXME all
-BRIDGE_IMPEXP bool DbgValToString(const char* string, duint value)
+BRIDGE_IMPEXP bool DbgValSetBuffer(const char* string, const void* data, size_t size)
 {
-    return _dbg_valtostring(string, value);
+    return _dbg_valsetbuffer(string, data, size);
+}
+
+BRIDGE_IMPEXP bool DbgValSetScalar(const char* string, duint value)
+{
+    return _dbg_valsetscalar(string, value);
+}
+
+// Deprecated api, only provided for binary compatibility
+extern "C" __declspec(dllexport) bool DbgValToString(const char* string, duint value)
+{
+    return DbgValSetScalar(string, value);
 }
 
 BRIDGE_IMPEXP bool DbgMemIsValidReadPtr(duint addr)
@@ -1163,6 +1217,11 @@ BRIDGE_IMPEXP void DbgGetThreadList(THREADLIST* list)
 BRIDGE_IMPEXP void DbgSettingsUpdated()
 {
     _dbg_sendmessage(DBG_SETTINGS_UPDATED, 0, 0);
+}
+
+BRIDGE_IMPEXP bool DbgIsTesting()
+{
+    return _dbg_sendmessage(DBG_IS_TESTING, 0, 0) != 0;
 }
 
 BRIDGE_IMPEXP void DbgDisasmFastAt(duint addr, BASIC_INSTRUCTION_INFO* basicinfo)

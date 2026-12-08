@@ -37,6 +37,8 @@
 #include "dbghelp_safe.h"
 #include "symbolinfo.h"
 #include "typevisitor.h"
+#include "testing.h"
+#include "addresscolor.h"
 
 static bool bOnlyCipAutoComments = false;
 static bool bNoSourceLineAutoComments = false;
@@ -92,7 +94,7 @@ extern "C" DLL_EXPORT bool _dbg_valfromstring(const char* string, duint* value)
 
 extern "C" DLL_EXPORT bool _dbg_isdebugging()
 {
-    return bIsDebugging;
+    return dbgisdebugging();
 }
 
 extern "C" DLL_EXPORT bool _dbg_isjumpgoingtoexecute(duint addr)
@@ -576,6 +578,16 @@ extern "C" DLL_EXPORT bool _dbg_addrinfoget(duint addr, SEGMENTREG segment, BRID
             strncat_s(addrinfo->comment, comment.c_str(), _TRUNCATE);
         }
     }
+    if(addrinfo->flags & flagaddresscolor)
+    {
+        duint color;
+        if(AddressColorGet(addr, &color))
+        {
+            addrinfo->color = (unsigned int)color;
+            retval = true;
+        }
+    }
+
     PLUG_CB_ADDRINFO info;
     info.addr = addr;
     info.addrinfo = addrinfo;
@@ -735,9 +747,14 @@ extern "C" DLL_EXPORT bool _dbg_getregdump(REGDUMP_AVX512* regdump)
     return true;
 }
 
-extern "C" DLL_EXPORT bool _dbg_valtostring(const char* string, duint value)
+extern "C" DLL_EXPORT bool _dbg_valsetbuffer(const char* string, const void* data, size_t size)
 {
-    return valtostring(string, value, true);
+    return valsetbuffer(string, data, size, true);
+}
+
+extern "C" DLL_EXPORT bool _dbg_valsetscalar(const char* string, duint value)
+{
+    return valsetscalar(string, value, true);
 }
 
 extern "C" DLL_EXPORT int _dbg_getbplist(BPXTYPE type, BPMAP* bpmap)
@@ -914,6 +931,7 @@ extern "C" DLL_EXPORT duint _dbg_sendmessage(DBGMSG type, void* param1, void* pa
         case DBG_RELEASE_ENCODE_TYPE_BUFFER:
         case DBG_GET_TIME_WASTED_COUNTER:
         case DBG_GET_DEBUG_ENGINE:
+        case DBG_IS_TESTING:
             break;
         //the rest is unsafe -> throw an exception when people try to call them
         default:
@@ -960,13 +978,13 @@ extern "C" DLL_EXPORT duint _dbg_sendmessage(DBGMSG type, void* param1, void* pa
 
     case DBG_SCRIPT_CMDEXEC:
     {
-        return ScriptCmdExecAwait((const char*)param1, true, nullptr);
+        return ScriptCmdExecAwait((const char*)param1, true, nullptr) != ScriptCommandOutcome::Abort;
     }
     break;
 
     case DBG_SCRIPT_ABORT:
     {
-        ScriptAbortAwait();
+        ScriptInterruptAwait(ScriptInterrupt::AbortUser);
     }
     break;
 
@@ -1055,6 +1073,7 @@ extern "C" DLL_EXPORT duint _dbg_sendmessage(DBGMSG type, void* param1, void* pa
         SetEngineVariable(UE_ENGINE_SAFE_ATTACH, settingboolget("Engine", "SafeAttach", false));
         SetEngineVariable(UE_ENGINE_MEMBP_ALT, settingboolget("Engine", "MembpAlt", false));
         SetEngineVariable(UE_ENGINE_DISABLE_ASLR, settingboolget("Engine", "DisableAslr", false));
+        SetEngineVariable(UE_ENGINE_NO_CONSOLE_WINDOW, settingboolget("Engine", "NoConsoleWindow", false));
         bOnlyCipAutoComments = settingboolget("Disassembler", "OnlyCipAutoComments", false);
         bNoSourceLineAutoComments = settingboolget("Disassembler", "NoSourceLineAutoComments", false);
         bListAllPages = settingboolget("Engine", "ListAllPages", false);
@@ -1187,6 +1206,12 @@ extern "C" DLL_EXPORT duint _dbg_sendmessage(DBGMSG type, void* param1, void* pa
 
         if(BridgeSettingGetUint("Engine", "DefaultTypePtrDepth", &setting) && (dsint)setting >= 0)
             gDefaultMaxPtrDepth = int(setting);
+    }
+    break;
+
+    case DBG_IS_TESTING:
+    {
+        return TestIsEnabled() ? 1 : 0;
     }
     break;
 
@@ -1340,6 +1365,19 @@ extern "C" DLL_EXPORT duint _dbg_sendmessage(DBGMSG type, void* param1, void* pa
     case DBG_DELETE_AUTO_BOOKMARK_RANGE:
     {
         BookmarkDelRange((duint)param1, (duint)param2, false);
+    }
+    break;
+
+    case DBG_DELETE_ADDRESSCOLOR_RANGE:
+    {
+        AddressColorDelRange((duint)param1, (duint)param2, true);
+    }
+    break;
+
+    case DBG_SET_ADDRESSCOLOR_RANGE:
+    {
+        const auto info = (const ADDRESSCOLOR_RANGE*)param1;
+        return info && AddressColorSetRange(info->start, info->end, info->color, true);
     }
     break;
 
@@ -1528,7 +1566,7 @@ extern "C" DLL_EXPORT duint _dbg_sendmessage(DBGMSG type, void* param1, void* pa
 
     case DBG_GET_THREAD_ID:
     {
-        return duint(ThreadGetId(hActiveThread));
+        return duint(GetDebugData()->dwThreadId);
     }
     break;
 

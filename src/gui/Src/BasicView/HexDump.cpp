@@ -5,6 +5,7 @@
 #include <QMessageBox>
 #include <QFloat16>
 #include <QDebug>
+#include <QAccessible>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QStringDecoder>
@@ -54,6 +55,7 @@ HexDump::HexDump(Architecture* architecture, QWidget* parent, MemoryPage* memPag
     connect(Bridge::getBridge(), SIGNAL(updateDump()), this, SLOT(updateDumpSlot()));
     connect(Bridge::getBridge(), SIGNAL(dbgStateChanged(DBGSTATE)), this, SLOT(debugStateChanged(DBGSTATE)));
     connect(this, &HexDump::selectionUpdated, this, &HexDump::updateSelectionUnderline);
+    connect(this, SIGNAL(selectionUpdated()), this, SLOT(selectionChangedSlot()));
     setupCopyMenu();
 
     Initialize();
@@ -91,6 +93,20 @@ void HexDump::updateColors()
     mSystemModuleDataPointerHighlightColor = ConfigColor("HexDumpSystemModuleDataPointerHighlightColor");
     mUnknownCodePointerHighlightColor = ConfigColor("HexDumpUnknownCodePointerHighlightColor");
     mUnknownDataPointerHighlightColor = ConfigColor("HexDumpUnknownDataPointerHighlightColor");
+
+    duint addressColorCount = ConfigUint("Colors", "AddressColorCount");
+    duint addressColorAlpha = ConfigUint("Colors", "AddressColorAlpha");
+    mAddressColorPresets.assign(addressColorCount + 1, QColor(Qt::transparent));
+    for(duint i = 0; i < addressColorCount; i++)
+    {
+        char addressColor[MAX_SETTING_SIZE] = "";
+        if(BridgeSettingGet("Colors", QString("AddressColor%1").arg(i).toUtf8().constData(), addressColor))
+        {
+            QColor color = QColor(addressColor);
+            color.setAlpha(addressColorAlpha);
+            mAddressColorPresets[i + 1] = color;
+        }
+    }
 
     reloadData();
 }
@@ -347,7 +363,7 @@ QString HexDump::makeAddrText(duint va) const
     return std::move(addrText);
 }
 
-QString HexDump::makeCopyText()
+QString HexDump::makeCopyText() const
 {
     auto deltaRowBase = getSelectionStart() % getBytePerRowCount() + mByteOffset;
     if(deltaRowBase >= getBytePerRowCount())
@@ -559,6 +575,7 @@ void HexDump::mousePressEvent(QMouseEvent* event)
 
                         // TODO: only update if the selection actually changed
                         updateViewport();
+                        accessibilityMousePressSetColumn(event);
                     }
                 }
                 else if(colIndex == 0)
@@ -588,6 +605,7 @@ void HexDump::mousePressEvent(QMouseEvent* event)
 
                         // TODO: only update if the selection actually changed
                         updateViewport();
+                        accessibilityMousePressSetColumn(event);
                     }
                 }
 
@@ -653,6 +671,16 @@ void HexDump::keyPressEvent(QKeyEvent* event)
     }
     if(modifiers == Qt::NoModifier)
     {
+        auto firstVisibleSelection = [this]()
+        {
+            dsint rva = dsint(getTableOffset()) * dsint(getBytePerRowCount()) - mByteOffset;
+            return rva > 0 ? duint(rva) : 0;
+        };
+        auto lastValidSelection = [this]()
+        {
+            return mMemPage->getSize() ? mMemPage->getSize() - 1 : 0;
+        };
+
         //selStart -= selStart % granularity; //Align the selection to word boundary. TODO: Unaligned data?
         switch(key)
         {
@@ -684,6 +712,34 @@ void HexDump::keyPressEvent(QKeyEvent* event)
                 action = 1;
         }
         break;
+        case Qt::Key_PageUp:
+        {
+            AbstractTableView::keyPressEvent(event);
+            if(mMemPage->getSize())
+            {
+                selStart = firstVisibleSelection();
+                if(selStart > lastValidSelection())
+                    selStart = lastValidSelection();
+                action = -2;
+            }
+        }
+        break;
+        case Qt::Key_PageDown:
+        {
+            AbstractTableView::keyPressEvent(event);
+            if(mMemPage->getSize())
+            {
+                auto viewableRows = getViewableRowsCount();
+                auto lastVisibleRva = firstVisibleSelection();
+                if(viewableRows > 1)
+                    lastVisibleRva += (viewableRows - 1) * getBytePerRowCount();
+                selStart = lastVisibleRva;
+                if(selStart > lastValidSelection())
+                    selStart = lastValidSelection();
+                action = 2;
+            }
+        }
+        break;
         default:
             AbstractTableView::keyPressEvent(event);
         }
@@ -697,8 +753,34 @@ void HexDump::keyPressEvent(QKeyEvent* event)
                 verticalScrollBar()->triggerAction(QAbstractSlider::SliderSingleStepSub);
             setSingleSelection(selStart);
             if(granularity > 1)
-                expandSelectionUpTo(selStart + granularity - 1);
+            {
+                auto selectionEnd = selStart + granularity - 1;
+                auto lastSelection = lastValidSelection();
+                if(selectionEnd > lastSelection)
+                    selectionEnd = lastSelection;
+                expandSelectionUpTo(selectionEnd);
+            }
             reloadData();
+            if(QAccessible::isActive())
+            {
+                QAccessibleInterface* iface = QAccessible::queryAccessibleInterface(this);
+                if(iface)
+                {
+                    QAccessibleTableInterface* tface = (QAccessibleTableInterface*)iface->interface_cast(QAccessible::TableInterface);
+                    if(tface)
+                    {
+                        if(key == Qt::Key_Left && accessibilitySelectedColumn > 0)
+                        {
+                            accessibilitySelectedColumn--;
+                        }
+                        else if(key == Qt::Key_Right && accessibilitySelectedColumn < tface->columnCount() - 1)
+                        {
+                            accessibilitySelectedColumn++;
+                        }
+                    }
+                }
+                accessibilitySelectionChanged();
+            }
         }
     }
     else if(modifiers == Qt::ControlModifier || modifiers == (Qt::ControlModifier | Qt::AltModifier))
@@ -769,7 +851,7 @@ QString HexDump::paintContent(QPainter* painter, duint row, duint col, int x, in
     auto rva = row * bytePerRowCount - mByteOffset;
 
     if(col && mDescriptor.at(col - 1).isData)
-        printSelected(painter, row, col, x, y, w, h);
+        printBackground(painter, row, col, x, y, w, h);
 
     RichTextPainter::List richText;
     getColumnRichText(col, rva, richText);
@@ -778,7 +860,7 @@ QString HexDump::paintContent(QPainter* painter, duint row, duint col, int x, in
     return QString();
 }
 
-void HexDump::printSelected(QPainter* painter, duint row, duint col, int x, int y, int w, int h)
+void HexDump::printBackground(QPainter* painter, duint row, duint col, int x, int y, int w, int h)
 {
     if(col > 0 && col <= (duint)mDescriptor.size())
     {
@@ -793,13 +875,30 @@ void HexDump::printSelected(QPainter* painter, duint row, duint col, int x, int 
         for(int i = 0; i < curDescriptor.itemCount; i++)
         {
             int selectionX = x + i * itemPixWidth;
-            if(isSelected(rva + i * getSizeOf(curDescriptor.data.itemSize)))
+            duint itemRva = rva + i * getSizeOf(curDescriptor.data.itemSize);
+            int selectionWidth = itemPixWidth > w - (selectionX - x) ? w - (selectionX - x) : itemPixWidth;
+            selectionWidth = selectionWidth < 0 ? 0 : selectionWidth;
+            painter->setPen(mTextColor);
+
+            QColor backgroundColor = mBackgroundColor;
+            if(isSelected(itemRva))
+                backgroundColor = mSelectionColor;
+
+            unsigned int linePreset;
+            if(DbgGetAddressColorAt(rvaToVa(itemRva), &linePreset) && linePreset < mAddressColorPresets.size())
             {
-                int selectionWidth = itemPixWidth > w - (selectionX - x) ? w - (selectionX - x) : itemPixWidth;
-                selectionWidth = selectionWidth < 0 ? 0 : selectionWidth;
-                painter->setPen(mTextColor);
-                painter->fillRect(QRect(selectionX, y, selectionWidth, h), QBrush(mSelectionColor));
+                const QColor & color = mAddressColorPresets[linePreset];
+                backgroundColor = QColor(
+                                      (backgroundColor.red()   * (255 - color.alpha()) + color.red()   * color.alpha()) / 255,
+                                      (backgroundColor.green() * (255 - color.alpha()) + color.green() * color.alpha()) / 255,
+                                      (backgroundColor.blue()  * (255 - color.alpha()) + color.blue()  * color.alpha()) / 255,
+                                      backgroundColor.alpha()
+                                  );
             }
+
+            painter->setPen(mTextColor);
+            painter->fillRect(QRect(selectionX, y, selectionWidth, h), QBrush(backgroundColor));
+
             int separator = curDescriptor.separator;
             if(i && separator && !(i % separator))
             {
@@ -861,7 +960,7 @@ bool HexDump::isSelected(duint rva) const
     return rva >= mSelection.fromIndex && rva <= mSelection.toIndex;
 }
 
-void HexDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText)
+void HexDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText) const
 {
     RichTextPainter::CustomRichText_t curData;
     curData.underline = false;
@@ -1023,31 +1122,31 @@ void HexDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & ri
     }
 }
 
-void HexDump::toString(DataDescriptor desc, duint rva, uint8_t* data, RichTextPainter::CustomRichText_t & richText) //convert data to string
+void HexDump::toString(DataDescriptor desc, duint rva, const uint8_t* data, RichTextPainter::CustomRichText_t & richText) const //convert data to string
 {
     switch(desc.itemSize)
     {
     case Byte:
     {
-        byteToString(rva, *((uint8_t*)data), desc.byteMode, richText);
+        byteToString(rva, *((const uint8_t*)data), desc.byteMode, richText);
     }
     break;
 
     case Word:
     {
-        wordToString(rva, *((uint16_t*)data), desc.wordMode, richText);
+        wordToString(rva, *((const uint16_t*)data), desc.wordMode, richText);
     }
     break;
 
     case Dword:
     {
-        dwordToString(rva, *((uint32_t*)data), desc.dwordMode, richText);
+        dwordToString(rva, *((const uint32_t*)data), desc.dwordMode, richText);
     }
     break;
 
     case Qword:
     {
-        qwordToString(rva, *((uint64_t*)data), desc.qwordMode, richText);
+        qwordToString(rva, *((const uint64_t*)data), desc.qwordMode, richText);
     }
     break;
 
@@ -1073,7 +1172,7 @@ void HexDump::toString(DataDescriptor desc, duint rva, uint8_t* data, RichTextPa
         richText.textColor = ConfigColor("HexDumpModifiedBytesColor");
 }
 
-void HexDump::byteToString(duint rva, uint8_t byte, ByteViewMode mode, RichTextPainter::CustomRichText_t & richText)
+void HexDump::byteToString(duint rva, uint8_t byte, ByteViewMode mode, RichTextPainter::CustomRichText_t & richText) const
 {
     QString str = "";
 
@@ -1160,7 +1259,7 @@ void HexDump::byteToString(duint rva, uint8_t byte, ByteViewMode mode, RichTextP
     }
 }
 
-void HexDump::wordToString(duint rva, uint16_t word, WordViewMode mode, RichTextPainter::CustomRichText_t & richText)
+void HexDump::wordToString(duint rva, uint16_t word, WordViewMode mode, RichTextPainter::CustomRichText_t & richText) const
 {
     Q_UNUSED(rva);
     QString str;
@@ -1296,7 +1395,7 @@ void HexDump::qwordToString(duint rva, uint64_t qword, QwordViewMode mode, RichT
     richText.text = str;
 }
 
-void HexDump::twordToString(duint rva, void* tword, TwordViewMode mode, RichTextPainter::CustomRichText_t & richText)
+void HexDump::twordToString(duint rva, const void* tword, TwordViewMode mode, RichTextPainter::CustomRichText_t & richText)
 {
     Q_UNUSED(rva);
     QString str;
@@ -1652,4 +1751,35 @@ void HexDump::debugStateChanged(DBGSTATE state)
         setRowCount(0);
         reloadData();
     }
+}
+
+void HexDump::selectionChangedSlot()
+{
+    accessibilitySelectionChanged();
+}
+
+int HexDump::accessibilitySelectedRow() const
+{
+    const duint bytesPerRow = getBytePerRowCount();
+    if(bytesPerRow == 0)
+        return -1;
+
+    const duint selection = getInitialSelection();
+    const duint firstAddress = getTableOffsetRva();
+    const duint visibleSize = getViewableRowsCount() * bytesPerRow;
+    if(selection >= firstAddress && selection - firstAddress < visibleSize)
+        return static_cast<int>((selection - firstAddress) / bytesPerRow);
+    return -1;
+}
+
+void HexDump::setAddressColor(duint vaStart, duint vaEnd, unsigned int color)
+{
+    DbgSetAddressColorRange(vaStart, vaEnd, color);
+    updateViewport();
+}
+
+void HexDump::clearAddressColor(duint vaStart, duint vaEnd)
+{
+    DbgDelAddressColorRange(vaStart, vaEnd);
+    updateViewport();
 }

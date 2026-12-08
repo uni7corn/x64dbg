@@ -358,11 +358,11 @@ bool PDBDiaFile::open(const wchar_t* file, uint64_t loadAddress, DiaValidationDa
                         // https://stackoverflow.com/a/22848342/1806760
                         char guid_string[37]; // 32 hex chars + 4 hyphens + null terminator
                         sprintf_s(guid_string,
-                        "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                        guid.Data1, guid.Data2, guid.Data3,
-                        guid.Data4[0], guid.Data4[1], guid.Data4[2],
-                        guid.Data4[3], guid.Data4[4], guid.Data4[5],
-                        guid.Data4[6], guid.Data4[7]);
+                                  "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                                  guid.Data1, guid.Data2, guid.Data3,
+                                  guid.Data4[0], guid.Data4[1], guid.Data4[2],
+                                  guid.Data4[3], guid.Data4[4], guid.Data4[5],
+                                  guid.Data4[6], guid.Data4[7]);
                         return guid_string;
                     };
 
@@ -1056,6 +1056,7 @@ bool PDBDiaFile::convertSymbolInfo(IDiaSymbol* symbol, DiaSymbol_t & symbolInfo,
     symbolInfo.virtualAddress = -1;
     symbolInfo.perfectSize = false;
     symbolInfo.publicSymbol = false;
+    symbolInfo.function = false;
 
     hr = symbol->get_symTag(&symTagType);
     if(hr != S_OK)
@@ -1111,11 +1112,17 @@ bool PDBDiaFile::convertSymbolInfo(IDiaSymbol* symbol, DiaSymbol_t & symbolInfo,
     switch(symTagType)
     {
     case SymTagPublicSymbol:
+    {
         symbolInfo.type = DiaSymbolType::PUBLIC;
         symbolInfo.publicSymbol = true;
+        BOOL isFunction = FALSE;
+        if(symbol->get_function(&isFunction) == S_OK)
+            symbolInfo.function = isFunction != FALSE;
         break;
+    }
     case SymTagFunction:
         symbolInfo.type = DiaSymbolType::FUNCTION;
+        symbolInfo.function = true;
         break;
     case SymTagData:
         symbolInfo.type = DiaSymbolType::DATA;

@@ -4,24 +4,9 @@
 #include <QSet>
 #include <QMap>
 #include "Bridge.h"
-#include "CommonActions.h"
+#include "../Utils/ActionHelpers.h"
 
-class CPUWidget;
-class CPUMultiDump;
 class QPushButton;
-
-typedef struct
-{
-    const char* string;
-    unsigned int value;
-} STRING_VALUE_TABLE_t;
-
-#define SIZE_TABLE(table) (sizeof(table) / sizeof(*table))
-
-namespace Ui
-{
-    class RegistersView;
-}
 
 class RegistersView : public QScrollArea, public ActionHelper<RegistersView>
 {
@@ -31,44 +16,48 @@ public:
     // all possible register ids
     enum REGISTER_NAME : int
     {
-        CAX, CCX, CDX, CBX, CDI, CBP, CSI, CSP,
-#ifdef _WIN64
+        // Keep this in visual reading order. Accessibility filters out registers
+        // that are not part of the current x87/MMX or AVX-512 layout.
+        CAX, CBX, CCX, CDX, CBP, CSP, CSI, CDI,
+#if defined(_WIN64) || defined(__x86_64__)
         R8, R9, R10, R11, R12, R13, R14, R15,
-#endif //_WIN64
+#endif //defined(_WIN64) || defined(__x86_64__)
         CIP,
-        EFLAGS, CF, PF, AF, ZF, SF, TF, IF, DF, OF,
-        GS, FS, ES, DS, CS, SS,
+        EFLAGS,
+        ZF, PF, AF, OF, SF, DF, CF, TF, IF,
         LastError, LastStatus,
-        DR0, DR1, DR2, DR3, DR6, DR7,
-        // x87 stuff
+        GS, FS, ES, DS, CS, SS,
+        // Exactly one of these x87/MMX groups is visible at a time.
         x87r0, x87r1, x87r2, x87r3, x87r4, x87r5, x87r6, x87r7,
         x87st0, x87st1, x87st2, x87st3, x87st4, x87st5, x87st6, x87st7,
-        x87TagWord, x87ControlWord, x87StatusWord,
+        MM0, MM1, MM2, MM3, MM4, MM5, MM6, MM7,
+        x87TagWord,
         // x87 Tag Word fields
         x87TW_0, x87TW_1, x87TW_2, x87TW_3, x87TW_4, x87TW_5,
         x87TW_6, x87TW_7,
+        x87StatusWord,
         // x87 Status Word fields
-        x87SW_B, x87SW_C3, x87SW_TOP, x87SW_C2, x87SW_C1, x87SW_O,
-        x87SW_ES, x87SW_SF, x87SW_P, x87SW_U, x87SW_Z,
-        x87SW_D, x87SW_I, x87SW_C0,
+        x87SW_B, x87SW_C3, x87SW_C2, x87SW_C1, x87SW_C0, x87SW_ES,
+        x87SW_SF, x87SW_P, x87SW_U, x87SW_O, x87SW_Z, x87SW_D,
+        x87SW_I, x87SW_TOP,
+        x87ControlWord,
         // x87 Control Word fields
-        x87CW_IC, x87CW_RC, x87CW_PC, x87CW_PM,
-        x87CW_UM, x87CW_OM, x87CW_ZM, x87CW_DM, x87CW_IM,
-        //MxCsr
+        x87CW_IC, x87CW_ZM, x87CW_PM, x87CW_UM, x87CW_OM, x87CW_PC,
+        x87CW_DM, x87CW_IM, x87CW_RC,
+        // MxCsr
         MxCsr, MxCsr_FZ, MxCsr_PM, MxCsr_UM, MxCsr_OM, MxCsr_ZM,
-        MxCsr_IM, MxCsr_DM, MxCsr_DAZ, MxCsr_PE, MxCsr_UE, MxCsr_OE,
-        MxCsr_ZE, MxCsr_DE, MxCsr_IE, MxCsr_RC,
-        // MMX
-        MM0, MM1, MM2, MM3, MM4, MM5, MM6, MM7,
+        MxCsr_IM, MxCsr_UE, MxCsr_PE, MxCsr_DAZ, MxCsr_OE, MxCsr_ZE,
+        MxCsr_DE, MxCsr_IE, MxCsr_DM, MxCsr_RC,
         // shared XMM, YMM, ZMM
         XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
         XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14, XMM15,
         // The following registers are part of AVX-512
         XMM16, XMM17, XMM18, XMM19, XMM20, XMM21, XMM22, XMM23,
         XMM24, XMM25, XMM26, XMM27, XMM28, XMM29, XMM30, XMM31,
-#endif //_WIN64
+#endif //defined(_WIN64) || defined(__x86_64__)
         K0, K1, K2, K3, K4, K5, K6, K7,
+        DR0, DR1, DR2, DR3, DR6, DR7,
         UNKNOWN
     };
 protected:
@@ -96,7 +85,7 @@ protected:
         }
     };
 
-    struct REGDUMP_EXTENDED
+    struct alignas(16) REGDUMP_EXTENDED
     {
         REGISTERCONTEXT_AVX512 regcontext;
         FLAGS flags;
@@ -142,36 +131,40 @@ public:
     explicit RegistersView(QWidget* parent);
     ~RegistersView();
 
-    //QSize sizeHint() const;
+    QSize minimumSizeHint() const override { return QSize(0, 0); }
+    QSize sizeHint() const override { return QSize(200, 400); }
 
-    static void* operator new(size_t size);
-    static void operator delete(void* p);
     int getEstimateHeight();
 
     static bool isAVX512Supported();
 
+    void setRegisters(const REGDUMP* reg);
+    void setRegisters(const REGDUMP_AVX512* reg);
+
 public slots:
     virtual void refreshShortcutsSlot();
-    virtual void displayCustomContextMenuSlot(QPoint pos);
     virtual void debugStateChangedSlot(DBGSTATE state);
     void reload();
     void ShowFPU(bool set_showfpu);
     void onChangeFPUViewAction();
-    void SetChangeButton(QPushButton* push_button);
 
 signals:
     void refresh();
 
 protected:
+    class RegistersCanvas;
     QAction* setupAction(const QIcon & icon, const QString & text);
     QAction* setupAction(const QString & text);
     // events
-    virtual void mousePressEvent(QMouseEvent* event);
-    virtual void mouseDoubleClickEvent(QMouseEvent* event);
-    virtual void mouseMoveEvent(QMouseEvent* event);
-    virtual void paintEvent(QPaintEvent* event);
-    virtual void keyPressEvent(QKeyEvent* event);
+    virtual void mousePressEvent(QMouseEvent* event) override;
+    virtual void mouseDoubleClickEvent(QMouseEvent* event) override;
+    virtual void mouseMoveEvent(QMouseEvent* event) override;
+    virtual void paintEvent(QPaintEvent* event) override;
+    virtual void resizeEvent(QResizeEvent* event) override;
+    virtual void keyPressEvent(QKeyEvent* event) override;
     virtual void wheelEvent(QWheelEvent* event) override;
+
+    void paintRegisters(QPainter* p, const QRect & clip);
 
     // use-in-class-only methods
     void drawRegister(QPainter* p, REGISTER_NAME reg, char* value);
@@ -187,7 +180,7 @@ protected slots:
     void shutdownSlot();
     QString getRegisterLabel(REGISTER_NAME);
     int CompareRegisters(const REGISTER_NAME reg_name, REGDUMP_EXTENDED* regdump);
-    SIZE_T GetSizeRegister(const REGISTER_NAME reg_name);
+    size_t GetSizeRegister(const REGISTER_NAME reg_name);
     QString GetRegStringValueFromValue(REGISTER_NAME reg, const char* value);
     QString GetTagWordStateString(unsigned short);
     //unsigned int GetTagWordValueFromString(const char* string);
@@ -199,8 +192,6 @@ protected slots:
     //unsigned int GetMxCsrRCValueFromString(const char* string);
     //unsigned int GetStatusWordTOPValueFromString(const char* string);
     QString GetStatusWordTOPStateString(unsigned short state);
-    void setRegisters(REGDUMP* reg);
-    void setRegisters(REGDUMP_AVX512* reg);
     void appendRegister(QString & text, REGISTER_NAME reg, const char* name64, const char* name32);
 
     void onCopyToClipboardAction();
@@ -214,7 +205,6 @@ protected slots:
     void onCopyAllAction();
 protected:
     bool isActive;
-    QPushButton* mChangeViewButton;
     bool mShowFpu;
     int mVScrollOffset;
     int mRowsNeeded;
@@ -272,8 +262,9 @@ protected:
     bool mAVX512RegistersShown;
     void autoUpdateXMMModesAndRefresh();
     dsint mCip;
+    RegistersCanvas* mCanvas = nullptr;
+    void updateCanvasSize();
     std::vector<std::pair<const char*, uint8_t>> mHighlightRegs;
-    // menu actions
     QAction* mDisplaySTX;
     QAction* mDisplayx87rX;
     QAction* mDisplayMMX;
@@ -298,4 +289,9 @@ protected:
     QAction* SIMDHQWord;
     QAction* SIMDXMMSizeAuto;
     QAction* SIMDAlwaysShowAVX512;
+    REGISTER_NAME mAccessibilityPreviousSelected = UNKNOWN;
+    void accessibilitySelectionChanged();
+    void accessibilityValueChanged();
+    friend class AccessibleRegistersView;
+    friend class AccessibleRegistersViewItem;
 };

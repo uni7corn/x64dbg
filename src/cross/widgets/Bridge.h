@@ -5,13 +5,25 @@
 #include <QDebug>
 
 #include "Types.h"
+#include "RegisterContext.h"
 
 #define MAX_SETTING_SIZE 4096
+
+struct SettingsProvider
+{
+    virtual ~SettingsProvider() = default;
+    virtual bool get(const char* section, const char* key, char* value, size_t maxSize) = 0;
+    virtual bool set(const char* section, const char* key, const char* value) = 0;
+    virtual bool flush() { return true; }
+};
+
+void BridgeSetSettingsProvider(SettingsProvider* provider);
 
 bool BridgeSettingGet(const char* section, const char* key, char* value);
 bool BridgeSettingSet(const char* section, const char* key, const char* value);
 bool BridgeSettingGetUint(const char* section, const char* key, duint* value);
 bool BridgeSettingSetUint(const char* section, const char* key, duint value);
+bool BridgeSettingFlush();
 const wchar_t* BridgeUserDirectory();
 void* BridgeAlloc(size_t size);
 void BridgeFree(void* ptr);
@@ -68,6 +80,15 @@ typedef enum
     ARG_SINGLE
 } ARGTYPE;
 
+typedef enum
+{
+    InstructionBody = 0,
+    InstructionHeading = 1,
+    InstructionTailing = 2,
+    InstructionOverlapped = 3, // The byte was executed with differing instruction base addresses
+    TraceRecordByteTypeUnknown = 4 // The following is not implemented yet.
+} TRACERECORDBYTETYPE;
+
 typedef struct
 {
     uint32_t rva;
@@ -86,9 +107,10 @@ typedef struct
 struct DBGFUNCTIONS
 {
     duint(*GetTraceRecordHitCount)(duint addr);
+    TRACERECORDBYTETYPE(*GetTraceRecordByteType)(duint address);
     duint(*ModBaseFromAddr)(duint addr);
     bool (*ModNameFromAddr)(duint base, char* name, bool extension);
-    bool (*StringFormatInline)(char* dest, duint size, const char* format);
+    bool (*StringFormatInline)(const char* format, size_t size, char* dest);
     bool (*MemIsCodePage)(duint addr, bool refresh);
     void (*GetMnemonicBrief)(const char* mnem, size_t resultSize, char* result);
     bool (*ModRelocationAtAddr)(duint addr, DBGRELOCATIONINFO* relocation);
@@ -99,6 +121,14 @@ struct DBGFUNCTIONS
     bool (*MemPatch)(duint start, const unsigned char* data, duint size);
 };
 
+struct DbgSymbolInfo
+{
+    duint offset = 0;
+    bool isPltStub = false;
+    QString name;
+    QString moduleName;
+};
+
 struct MemoryProvider
 {
     virtual ~MemoryProvider() = default;
@@ -106,20 +136,36 @@ struct MemoryProvider
     virtual bool getRange(duint addr, duint & base, duint & size) = 0;
     virtual bool isCodePtr(duint addr) = 0;
     virtual bool isValidPtr(duint addr) = 0;
+    virtual bool write(duint /*addr*/, const void* /*src*/, duint /*size*/) { return false; }
+    virtual bool readRegister(const char* /*name*/, duint & /*value*/) { return false; }
+    virtual bool writeRegister(const char* /*name*/, duint /*value*/) { return false; }
+    virtual bool modBaseFromAddr(duint /*addr*/, duint & /*base*/) { return false; }
+    virtual bool modNameFromAddr(duint /*addr*/, char* /*buf*/, duint /*bufSize*/, bool /*extension*/) { return false; }
+    virtual bool modBaseFromName(const char* /*name*/, duint & /*base*/) { return false; }
+    virtual int modPartyFromAddr(duint /*addr*/) { return 0; }
+    virtual bool labelFromAddr(duint /*addr*/, char* /*buf*/, duint /*bufSize*/) { return false; }
+    virtual bool symbolFromAddr(duint /*addr*/, DbgSymbolInfo & /*out*/) { return false; }
+    virtual bool symbolFromName(const char* /*expr*/, duint & /*addr*/) { return false; }
 };
 
 void DbgSetMemoryProvider(MemoryProvider* provider);
 
+using BreakpointQueryFunc = BPXTYPE(*)(duint addr);
+void DbgSetBreakpointQuery(BreakpointQueryFunc func);
+
 bool DbgIsDebugging();
 DBGFUNCTIONS* DbgFunctions();
 bool DbgGetLabelAt(duint addr, SEGTYPE seg, char* label);
+bool DbgGetSymbolAt(duint addr, DbgSymbolInfo & out);
 bool DbgGetModuleAt(duint addr, char* module);
 bool DbgGetCommentAt(duint addr, char* comment);
+bool DbgGetAddressColorAt(duint addr, unsigned int* color);
+bool DbgSetAddressColorRange(duint start, duint end, unsigned int color);
 bool DbgGetBookmarkAt(duint addr);
 BPXTYPE DbgGetBpxTypeAt(duint addr);
 bool DbgMemIsValidReadPtr(duint addr);
 bool DbgGetStringAt(duint addr, char* str);
-bool DbgEval(const char* expr, bool* success = nullptr);
+duint DbgEval(const char* expr, bool* success = nullptr);
 duint DbgValFromString(const char* expr);
 bool DbgCmdExec(const char* cmd);
 bool DbgCmdExecDirect(const char* cmd);
@@ -137,6 +183,7 @@ void* DbgGetEncodeTypeBuffer(duint addr, duint* size);
 bool DbgSetEncodeType(duint addr, duint size, ENCODETYPE type);
 void DbgDelEncodeTypeRange(duint start, duint end);
 void DbgDelEncodeTypeSegment(duint start);
+void DbgDelAddressColorRange(duint start, duint end);
 
 struct TYPEDESCRIPTOR;
 
@@ -192,6 +239,7 @@ public:
     static void CopyToClipboard(const QString & str);
 
     void addMsgToLog(const QByteArray & bytes);
+    void setDebugState(DBGSTATE state, duint cip = 0);
 
     duint mLastCip = 0;
     bool mIsRunning = true;

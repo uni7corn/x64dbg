@@ -41,6 +41,9 @@ set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 include("cmake/VSToolchain.cmake")
 
 project(x64dbg
+	LANGUAGES
+		C
+		CXX
 	DESCRIPTION
 		"An open-source x64/x32 debugger for windows."
 )
@@ -74,6 +77,26 @@ endif()
 add_subdirectory("src/gui/Src/ThirdPartyLibs/md4c")
 set(CMAKE_FOLDER ${CMKR_CMAKE_FOLDER})
 
+# Subdirectory: src/third_party
+set(CMKR_CMAKE_FOLDER ${CMAKE_FOLDER})
+if(CMAKE_FOLDER)
+	set(CMAKE_FOLDER "${CMAKE_FOLDER}/src/third_party")
+else()
+	set(CMAKE_FOLDER "src/third_party")
+endif()
+add_subdirectory("src/third_party")
+set(CMAKE_FOLDER ${CMKR_CMAKE_FOLDER})
+
+# Subdirectory: src/tests
+set(CMKR_CMAKE_FOLDER ${CMAKE_FOLDER})
+if(CMAKE_FOLDER)
+	set(CMAKE_FOLDER "${CMAKE_FOLDER}/src/tests")
+else()
+	set(CMAKE_FOLDER "src/tests")
+endif()
+add_subdirectory("src/tests")
+set(CMAKE_FOLDER ${CMKR_CMAKE_FOLDER})
+
 # Target: bridge
 set(bridge_SOURCES
 	cmake.toml
@@ -85,6 +108,7 @@ set(bridge_SOURCES
 	"src/bridge/bridgemain.cpp"
 	"src/bridge/bridgemain.h"
 	"src/bridge/bridgemain_checker.c"
+	"src/bridge/startupargs.h"
 )
 
 add_library(bridge SHARED)
@@ -113,13 +137,11 @@ endif()
 # Target: btparser
 set(btparser_SOURCES
 	cmake.toml
-	"src/dbg/btparser/btparser/ast.h"
 	"src/dbg/btparser/btparser/helpers.h"
 	"src/dbg/btparser/btparser/keywords.h"
 	"src/dbg/btparser/btparser/lexer.cpp"
 	"src/dbg/btparser/btparser/lexer.h"
 	"src/dbg/btparser/btparser/operators.h"
-	"src/dbg/btparser/btparser/parser.cpp"
 	"src/dbg/btparser/btparser/parser.h"
 	"src/dbg/btparser/btparser/testfiles.h"
 )
@@ -128,6 +150,12 @@ add_library(btparser STATIC)
 
 target_sources(btparser PRIVATE ${btparser_SOURCES})
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${btparser_SOURCES})
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_C_COMPILER_ID MATCHES "Clang") # clang-any
+	target_compile_options(btparser PUBLIC
+		-Wno-self-assign-field
+	)
+endif()
 
 target_include_directories(btparser PUBLIC
 	"src/dbg/btparser"
@@ -144,6 +172,7 @@ set(dbg_SOURCES
 	"src/dbg/WinInet-Downloader/downslib.cpp"
 	"src/dbg/WinInet-Downloader/downslib.h"
 	"src/dbg/XEDParse/XEDParse.h"
+	"src/dbg/_apichecker.c"
 	"src/dbg/_dbgfunctions.cpp"
 	"src/dbg/_dbgfunctions.h"
 	"src/dbg/_exports.cpp"
@@ -186,6 +215,8 @@ set(dbg_SOURCES
 	"src/dbg/_scriptapi_stack.h"
 	"src/dbg/_scriptapi_symbol.cpp"
 	"src/dbg/_scriptapi_symbol.h"
+	"src/dbg/addresscolor.cpp"
+	"src/dbg/addresscolor.h"
 	"src/dbg/addrinfo.cpp"
 	"src/dbg/addrinfo.h"
 	"src/dbg/analysis/AnalysisPass.cpp"
@@ -231,6 +262,8 @@ set(dbg_SOURCES
 	"src/dbg/commandline.h"
 	"src/dbg/commandparser.cpp"
 	"src/dbg/commandparser.h"
+	"src/dbg/commands/cmd-addresscolor.cpp"
+	"src/dbg/commands/cmd-addresscolor.h"
 	"src/dbg/commands/cmd-all.h"
 	"src/dbg/commands/cmd-analysis.cpp"
 	"src/dbg/commands/cmd-analysis.h"
@@ -276,6 +309,8 @@ set(dbg_SOURCES
 	"src/dbg/console.h"
 	"src/dbg/database.cpp"
 	"src/dbg/database.h"
+	"src/dbg/database_cb_batcher.cpp"
+	"src/dbg/database_cb_batcher.h"
 	"src/dbg/datainst_helper.cpp"
 	"src/dbg/datainst_helper.h"
 	"src/dbg/dbghelp_safe.cpp"
@@ -373,6 +408,8 @@ set(dbg_SOURCES
 	"src/dbg/taskthread.h"
 	"src/dbg/tcpconnections.cpp"
 	"src/dbg/tcpconnections.h"
+	"src/dbg/testing.cpp"
+	"src/dbg/testing.h"
 	"src/dbg/thread.cpp"
 	"src/dbg/thread.h"
 	"src/dbg/threading.cpp"
@@ -488,6 +525,24 @@ endif()
 # Target: gui
 set(gui_SOURCES
 	cmake.toml
+	"src/gui/Src/Accessible/Accessible.cpp"
+	"src/gui/Src/Accessible/Accessible.h"
+	"src/gui/Src/Accessible/AccessibleAbstractTableView.cpp"
+	"src/gui/Src/Accessible/AccessibleAbstractTableView.h"
+	"src/gui/Src/Accessible/AccessibleAbstractTableViewCell.cpp"
+	"src/gui/Src/Accessible/AccessibleAbstractTableViewCell.h"
+	"src/gui/Src/Accessible/AccessibleAbstractTableViewCellTitle.cpp"
+	"src/gui/Src/Accessible/AccessibleAbstractTableViewCellTitle.h"
+	"src/gui/Src/Accessible/AccessibleDisassembly.cpp"
+	"src/gui/Src/Accessible/AccessibleDisassembly.h"
+	"src/gui/Src/Accessible/AccessibleHexDump.cpp"
+	"src/gui/Src/Accessible/AccessibleHexDump.h"
+	"src/gui/Src/Accessible/AccessibleRegistersView.cpp"
+	"src/gui/Src/Accessible/AccessibleRegistersView.h"
+	"src/gui/Src/Accessible/AccessibleStdTable.cpp"
+	"src/gui/Src/Accessible/AccessibleStdTable.h"
+	"src/gui/Src/Accessible/AccessibleTraceBrowser.cpp"
+	"src/gui/Src/Accessible/AccessibleTraceBrowser.h"
 	"src/gui/Src/BasicView/AbstractSearchList.h"
 	"src/gui/Src/BasicView/AbstractStdTable.cpp"
 	"src/gui/Src/BasicView/AbstractStdTable.h"
@@ -853,6 +908,7 @@ target_link_libraries(gui PRIVATE
 	md4c-html
 	winmm
 	wininet
+	dwmapi
 )
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
@@ -892,53 +948,6 @@ set_target_properties(gui PROPERTIES
 
 set(CMKR_TARGET gui)
 include("cmake/deps.cmake")
-
-# Target: loaddll
-set(loaddll_SOURCES
-	cmake.toml
-	"src/loaddll/loaddll.cpp"
-)
-
-add_executable(loaddll)
-
-target_sources(loaddll PRIVATE ${loaddll_SOURCES})
-source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${loaddll_SOURCES})
-
-if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
-	target_link_libraries(loaddll PRIVATE
-		"${CMAKE_CURRENT_SOURCE_DIR}/src/dbg/ntdll/ntdll_x86.lib"
-	)
-endif()
-
-if(CMAKE_SIZEOF_VOID_P EQUAL 8) # x64
-	target_link_libraries(loaddll PRIVATE
-		"${CMAKE_CURRENT_SOURCE_DIR}/src/dbg/ntdll/ntdll_x64.lib"
-	)
-endif()
-
-if(MSVC) # msvc
-	target_link_libraries(loaddll PRIVATE
-		Delayimp
-	)
-endif()
-
-if(MSVC) # msvc
-	target_link_options(loaddll PRIVATE
-		"/DELAYLOAD:user32.dll"
-	)
-endif()
-
-set_target_properties(loaddll PROPERTIES
-	MSVC_RUNTIME_LIBRARY
-		"MultiThreaded$<$<CONFIG:Debug>:Debug>"
-	WIN32_EXECUTABLE
-		ON
-)
-
-get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
-if(NOT CMKR_VS_STARTUP_PROJECT)
-	set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT loaddll)
-endif()
 
 # Target: exe
 set(exe_SOURCES
@@ -991,14 +1000,29 @@ endif()
 
 if(MSVC) # msvc
 	target_link_options(exe PRIVATE
-		"/DEF:${CMAKE_SOURCE_DIR}/src/exe/signaturecheck.def"
+		"/MANIFEST:NO"
 		"/DELAYLOAD:user32.dll"
 		"/DELAYLOAD:wintrust.dll"
 		"/DELAYLOAD:$<TARGET_FILE_NAME:bridge>"
 		"/NOIMPLIB"
 		"/NOEXP"
+		"/LARGEADDRESSAWARE"
 	)
 endif()
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
+	add_dependencies(exe
+		launcher
+	)
+endif()
+
+add_dependencies(exe
+	dbg
+	gui
+	loaddll
+	deps
+	third_party
+)
 
 set_target_properties(exe PROPERTIES
 	MSVC_RUNTIME_LIBRARY
@@ -1011,6 +1035,8 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
 	set_target_properties(exe PROPERTIES
 		OUTPUT_NAME
 			x32dbg
+		ARCHIVE_OUTPUT_NAME
+			x32dbg_exe
 		PDB_NAME
 			x32dbg_exe
 	)
@@ -1020,6 +1046,8 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8) # x64
 	set_target_properties(exe PROPERTIES
 		OUTPUT_NAME
 			x64dbg
+		ARCHIVE_OUTPUT_NAME
+			x64dbg_exe
 		PDB_NAME
 			x64dbg_exe
 	)
@@ -1030,9 +1058,52 @@ if(NOT CMKR_VS_STARTUP_PROJECT)
 	set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT exe)
 endif()
 
-set(CMKR_TARGET exe)
-# Make the executable the main target
-add_dependencies(exe dbg gui loaddll deps)
+# Target: loaddll
+set(loaddll_SOURCES
+	cmake.toml
+	"src/loaddll/loaddll.cpp"
+)
+
+add_executable(loaddll)
+
+target_sources(loaddll PRIVATE ${loaddll_SOURCES})
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${loaddll_SOURCES})
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
+	target_link_libraries(loaddll PRIVATE
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/dbg/ntdll/ntdll_x86.lib"
+	)
+endif()
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 8) # x64
+	target_link_libraries(loaddll PRIVATE
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/dbg/ntdll/ntdll_x64.lib"
+	)
+endif()
+
+if(MSVC) # msvc
+	target_link_libraries(loaddll PRIVATE
+		Delayimp
+	)
+endif()
+
+if(MSVC) # msvc
+	target_link_options(loaddll PRIVATE
+		"/DELAYLOAD:user32.dll"
+	)
+endif()
+
+set_target_properties(loaddll PROPERTIES
+	MSVC_RUNTIME_LIBRARY
+		"MultiThreaded$<$<CONFIG:Debug>:Debug>"
+	WIN32_EXECUTABLE
+		ON
+)
+
+get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+if(NOT CMKR_VS_STARTUP_PROJECT)
+	set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT loaddll)
+endif()
 
 # Target: headless
 set(headless_SOURCES
@@ -1059,17 +1130,18 @@ target_link_libraries(headless PRIVATE
 
 if(MSVC) # msvc
 	target_link_options(headless PRIVATE
-		"/DEF:${CMAKE_SOURCE_DIR}/src/exe/signaturecheck.def"
+		"/LARGEADDRESSAWARE"
 	)
 endif()
+
+add_dependencies(headless
+	exe
+)
 
 get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
 if(NOT CMKR_VS_STARTUP_PROJECT)
 	set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT headless)
 endif()
-
-set(CMKR_TARGET headless)
-add_dependencies(headless exe)
 
 # Target: launcher
 if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
@@ -1091,6 +1163,12 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
 		Comctl32
 	)
 
+	if(MSVC) # msvc
+		target_link_options(launcher PRIVATE
+			"/MANIFEST:NO"
+		)
+	endif()
+
 	set_target_properties(launcher PROPERTIES
 		MSVC_RUNTIME_LIBRARY
 			"MultiThreaded$<$<CONFIG:Debug>:Debug>"
@@ -1111,8 +1189,5 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
 	if(NOT CMKR_VS_STARTUP_PROJECT)
 		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT launcher)
 	endif()
-
-	set(CMKR_TARGET launcher)
-	add_dependencies(exe launcher)
 
 endif()

@@ -28,14 +28,12 @@ static bool cbEnableAllBreakpoints(const BREAKPOINT* bp)
     if(bp->type != BPNORMAL || bp->enabled)
         return true;
 
-    if(!SetBPX(bp->addr, bp->titantype, cbUserBreakpoint))
+    if(!SetBPX(bp->addr, bp->titantype, cbUserBreakpoint) && MemIsValidReadPtr(bp->addr))
     {
-        if(!MemIsValidReadPtr(bp->addr))
-            return true;
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not enable breakpoint %p (SetBPX)\n"), bp->addr);
         return false;
     }
-    if(!BpEnable(bp->addr, BPNORMAL, true))
+    if(!BpEnable(*bp, true))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not enable breakpoint %p (BpEnable)\n"), bp->addr);
         return false;
@@ -48,12 +46,12 @@ static bool cbDisableAllBreakpoints(const BREAKPOINT* bp)
     if(bp->type != BPNORMAL || !bp->enabled)
         return true;
 
-    if(!BpEnable(bp->addr, BPNORMAL, false))
+    if(!BpEnable(*bp, false))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not disable breakpoint %p (BpEnable)\n"), bp->addr);
         return false;
     }
-    if(!DeleteBPX(bp->addr))
+    if(bp->active && !DeleteBPX(bp->addr))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not disable breakpoint %p (DeleteBPX)\n"), bp->addr);
         return false;
@@ -223,7 +221,7 @@ bool cbDebugEnableBPX(int argc, char* argv[])
     BREAKPOINT found;
     if(BpGet(0, BPNORMAL, argv[1], &found)) //found a breakpoint with name
     {
-        if(!SetBPX(found.addr, found.titantype, cbUserBreakpoint))
+        if(!SetBPX(found.addr, found.titantype, cbUserBreakpoint) && MemIsValidReadPtr(found.addr))
         {
             dprintf(QT_TRANSLATE_NOOP("DBG", "Could not enable breakpoint %p (SetBPX)\n"), found.addr);
             return false;
@@ -248,7 +246,7 @@ bool cbDebugEnableBPX(int argc, char* argv[])
         GuiUpdateAllViews();
         return true;
     }
-    if(!SetBPX(found.addr, found.titantype, cbUserBreakpoint))
+    if(!SetBPX(found.addr, found.titantype, cbUserBreakpoint) && MemIsValidReadPtr(found.addr))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not enable breakpoint %p (SetBPX)\n"), found.addr);
         return false;
@@ -634,8 +632,9 @@ static bool cbDeleteAllMemoryBreakpoints(const BREAKPOINT* bp)
 {
     if(bp->type != BPMEMORY)
         return true;
-    duint size;
-    MemFindBaseAddr(bp->addr, &size);
+    auto size = bp->memsize;
+    if(size == 0)
+        MemFindBaseAddr(bp->addr, &size);
     if(!BpDelete(*bp))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Delete memory breakpoint failed (BpDelete): %p\n"), bp->addr);
@@ -653,8 +652,9 @@ static bool cbEnableAllMemoryBreakpoints(const BREAKPOINT* bp)
 {
     if(bp->type != BPMEMORY || bp->enabled)
         return true;
-    duint size = 0;
-    MemFindBaseAddr(bp->addr, &size);
+    auto size = bp->memsize;
+    if(size == 0)
+        MemFindBaseAddr(bp->addr, &size);
     if(!BpEnable(bp->addr, BPMEMORY, true))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not enable memory breakpoint %p (BpEnable)\n"), bp->addr);
@@ -727,6 +727,7 @@ bool cbDebugSetMemoryBpx(int argc, char* argv[])
             break;
         }
     }
+
     duint size = 0;
     duint base = MemFindBaseAddr(addr, &size, true);
     bool singleshoot = false;
@@ -834,8 +835,9 @@ bool cbDebugDeleteMemoryBreakpoint(int argc, char* argv[])
     BREAKPOINT found;
     if(BpGet(0, BPMEMORY, argv[1], &found)) //found a breakpoint with name
     {
-        duint size;
-        MemFindBaseAddr(found.addr, &size);
+        auto size = found.memsize;
+        if(size == 0)
+            MemFindBaseAddr(found.addr, &size);
         if(!BpDelete(found.addr, BPMEMORY))
         {
             dprintf(QT_TRANSLATE_NOOP("DBG", "Delete memory breakpoint failed: %p (BpDelete)\n"), found.addr);
@@ -855,8 +857,9 @@ bool cbDebugDeleteMemoryBreakpoint(int argc, char* argv[])
         dprintf(QT_TRANSLATE_NOOP("DBG", "No such memory breakpoint \"%s\"\n"), argv[1]);
         return false;
     }
-    duint size;
-    MemFindBaseAddr(found.addr, &size);
+    auto size = found.memsize;
+    if(size == 0)
+        MemFindBaseAddr(found.addr, &size);
     if(!BpDelete(found.addr, BPMEMORY))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Delete memory breakpoint failed: %p (BpDelete)\n"), found.addr);
@@ -900,8 +903,9 @@ bool cbDebugEnableMemoryBreakpoint(int argc, char* argv[])
         GuiUpdateAllViews();
         return true;
     }
-    duint size = 0;
-    MemFindBaseAddr(found.addr, &size);
+    auto size = found.memsize;
+    if(size == 0)
+        MemFindBaseAddr(found.addr, &size);
     if(!SetMemoryBPXEx(found.addr, size, (TitanMemoryBreakpointType)found.titantype, !found.singleshoot, cbMemoryBreakpoint))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not enable memory breakpoint %p (SetMemoryBPXEx)\n"), found.addr);
@@ -944,8 +948,9 @@ bool cbDebugDisableMemoryBreakpoint(int argc, char* argv[])
         dputs(QT_TRANSLATE_NOOP("DBG", "Memory breakpoint already disabled!"));
         return true;
     }
-    duint size = 0;
-    MemFindBaseAddr(found.addr, &size);
+    auto size = found.memsize;
+    if(size == 0)
+        MemFindBaseAddr(found.addr, &size);
     if(!RemoveMemoryBPX(found.addr, size))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Could not disable memory breakpoint %p (RemoveMemoryBPX)\n"), found.addr);

@@ -37,7 +37,9 @@
 #include "debugger_cookie.h"
 #include "debugger_tracing.h"
 #include "handles.h"
+#include <mutex>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 // Debugging variables
 static PROCESS_INFORMATION g_pi = {0, 0, 0, 0};
@@ -50,12 +52,25 @@ static duint pDebuggedEntry = 0;
 static bool bRepeatIn = false;
 static duint stepRepeat = 0;
 static bool bIsAttached = false;
+static bool bPauseAtAttach = false;
+static INIT_STRUCT* activeDebugLoopInit = nullptr;
+static std::atomic<DWORD> dwAttachMainThread{ 0 };
+static std::atomic_bool bBreakInExpected{ false };
+static std::atomic<DWORD> dwBreakInThreadId{ 0 };
+static std::atomic<duint> breakInThreadStartAddress{ 0 };
+static std::mutex pauseRequestMutex;
+static bool bPauseRequestPending = false;
+static ULONGLONG pauseRequestTime = 0;
+static duint pauseBreakpointAddr = 0;
+static uint64_t pauseRequestGeneration = 0;
 static bool bSkipExceptions = false;
 static duint skipExceptionCount = 0;
 static bool bFreezeStack = false;
 static std::vector<ExceptionFilter> exceptionFilters;
 static HANDLE hEvent = 0;
 static duint tidToResume = 0;
+static DWORD gPausedThreadSwitchPrevId = 0;
+static DWORD gTitleThreadSwitchPrevId = 0;
 static HANDLE hMemMapThread = 0;
 static bool bStopMemMapThread = false;
 static HANDLE hTimeWastedCounterThread = 0;
@@ -100,6 +115,7 @@ HANDLE mForegroundHandle;
 duint gRtrPreviousCSP = 0;
 static bool bAbortStepping = false;
 static TITANCBSTEP gStepIntoPartyCallback;
+static TITANCBSTEP gStepOverPartyCallback;
 HANDLE hDebugLoopThread = nullptr;
 DWORD dwDebugFlags = 0;
 std::atomic_bool bIsDebugging;
@@ -162,7 +178,7 @@ void dbgforcebreaktrace()
 
 bool dbgstepactive()
 {
-    return stepRepeat > 1 || gRtrPreviousCSP != 0 || gStepIntoPartyCallback != nullptr;
+    return stepRepeat > 1 || gRtrPreviousCSP != 0 || gStepIntoPartyCallback != nullptr || gStepOverPartyCallback != nullptr;
 }
 
 void dbgforcebreakstep()
@@ -177,6 +193,16 @@ bool dbgsettracelogfile(const char* fileName)
 {
     traceState.SetLogFile(fileName);
     return true;
+}
+
+void dbgsettracepartyfilter(int party)
+{
+    traceState.SetPartyFilter(party);
+}
+
+int dbggettracepartyfilter()
+{
+    return traceState.GetPartyFilter();
 }
 
 static DWORD WINAPI memMapThread(void* ptr)
@@ -263,20 +289,20 @@ void cbDebuggerPaused()
     // Clear tracing conditions
     dbgcleartracestate();
     dbgClearRtuBreakpoints();
+    dbgclearpendingpause(true);
     bAbortStepping = false;
     stepRepeat = 0;
     // Trace record is not handled by this function currently.
     // Signal thread switch warning
     if(settingboolget("Engine", "HardcoreThreadSwitchWarning", false))
     {
-        static DWORD PrevThreadId = 0;
-        if(PrevThreadId == 0)
-            PrevThreadId = fdProcessInfo->dwThreadId; // Initialize to Main Thread
-        DWORD currentThreadId = ThreadGetId(hActiveThread);
-        if(currentThreadId != PrevThreadId && PrevThreadId != 0)
+        if(gPausedThreadSwitchPrevId == 0)
+            gPausedThreadSwitchPrevId = fdProcessInfo->dwThreadId; // Initialize to Main Thread
+        DWORD currentThreadId = GetDebugData()->dwThreadId;
+        if(currentThreadId != gPausedThreadSwitchPrevId && gPausedThreadSwitchPrevId != 0)
         {
-            dprintf(QT_TRANSLATE_NOOP("DBG", "Thread switched from %X to %X !\n"), PrevThreadId, currentThreadId);
-            PrevThreadId = currentThreadId;
+            dprintf(QT_TRANSLATE_NOOP("DBG", "Thread switched from %X to %X !\n"), gPausedThreadSwitchPrevId, currentThreadId);
+            gPausedThreadSwitchPrevId = currentThreadId;
         }
     }
     // Watchdog
@@ -316,6 +342,11 @@ bool dbgisrunning()
     return !waitislocked(WAITID_RUN);
 }
 
+bool dbgisdebugging()
+{
+    return bIsDebugging && fdProcessInfo != nullptr && fdProcessInfo->hProcess != nullptr;
+}
+
 bool dbgisdll()
 {
     return bFileIsDll;
@@ -324,6 +355,107 @@ bool dbgisdll()
 void dbgsetattachevent(HANDLE handle)
 {
     hEvent = handle;
+}
+
+static void signalDebugLoopStarted()
+{
+    auto init = activeDebugLoopInit;
+    activeDebugLoopInit = nullptr;
+    if(init && init->event)
+    {
+        auto event = init->event;
+        init->event = nullptr;
+        SetEvent(event);
+    }
+}
+
+DWORD dbggetattachmainthread()
+{
+    return dwAttachMainThread;
+}
+
+void dbgclearattachmainthread()
+{
+    dwAttachMainThread = 0;
+}
+
+PauseRequestAction dbgbeginpauserequest(uint64_t & generation)
+{
+    std::lock_guard<std::mutex> lock(pauseRequestMutex);
+    auto now = GetTickCount64();
+    if(bPauseRequestPending)
+    {
+        generation = pauseRequestGeneration;
+        if(now - pauseRequestTime >= 2000)
+            return PauseRequestAction::EscalateBreakIn;
+        if(pauseBreakpointAddr != 0)
+            return PauseRequestAction::AlreadyArmed;
+        return PauseRequestAction::ArmBreakpoint;
+    }
+    bPauseRequestPending = true;
+    pauseRequestTime = now;
+    pauseBreakpointAddr = 0;
+    generation = ++pauseRequestGeneration;
+    return PauseRequestAction::ArmBreakpoint;
+}
+
+void dbgrecordpausebreakpoint(uint64_t generation, duint addr)
+{
+    bool orphaned = false;
+    {
+        std::lock_guard<std::mutex> lock(pauseRequestMutex);
+        if(bPauseRequestPending && pauseRequestGeneration == generation)
+            pauseBreakpointAddr = addr;
+        else
+            orphaned = true;
+    }
+    if(orphaned && dbgisdebugging() && addr != 0 && !BpGet(addr, BPNORMAL, nullptr, nullptr))
+        DeleteBPX(addr);
+}
+
+void dbgclearpendingpause(bool deleteBreakpoint)
+{
+    duint bpAddr = 0;
+    {
+        std::lock_guard<std::mutex> lock(pauseRequestMutex);
+        bpAddr = pauseBreakpointAddr;
+        bPauseRequestPending = false;
+        pauseRequestTime = 0;
+        pauseBreakpointAddr = 0;
+        pauseRequestGeneration++;
+    }
+    if(deleteBreakpoint && bpAddr != 0 && !BpGet(bpAddr, BPNORMAL, nullptr, nullptr))
+        DeleteBPX(bpAddr);
+}
+
+static duint getBreakInThreadStartAddress()
+{
+    auto localNtdll = GetModuleHandleW(L"ntdll.dll");
+    auto localStart = localNtdll ? GetProcAddress(localNtdll, "DbgUiRemoteBreakin") : nullptr;
+    auto remoteNtdll = ModBaseFromName("ntdll.dll");
+    if(!localStart || !remoteNtdll)
+        return 0;
+    return remoteNtdll + (duint)localStart - (duint)localNtdll;
+}
+
+bool dbgspawnbreakinthread()
+{
+    if(bBreakInExpected.exchange(true))
+        return true;
+
+    // Record the remote entry point before creating the thread, because its
+    // debug events can arrive before DebugBreakProcess returns.
+    breakInThreadStartAddress = getBreakInThreadStartAddress();
+    dwBreakInThreadId = 0;
+    if(!DebugBreakProcess(fdProcessInfo->hProcess))
+    {
+        bBreakInExpected = false;
+        breakInThreadStartAddress = 0;
+        dputs(QT_TRANSLATE_NOOP("DBG", "Failed to create a break-in thread (DebugBreakProcess)"));
+        return false;
+    }
+    dputs(QT_TRANSLATE_NOOP("DBG", "Created a break-in thread to pause the debuggee"));
+    return true;
 }
 
 void dbgsetresumetid(duint tid)
@@ -490,19 +622,18 @@ static void DebugUpdateTitle(duint disasm_addr, bool analyzeThreadSwitch)
     else
         _snprintf_s(modtext, _TRUNCATE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Module: %s - ")), modname);
     char threadswitch[256] = "";
-    DWORD currentThreadId = ThreadGetId(hActiveThread);
+    DWORD currentThreadId = GetDebugData()->dwThreadId;
     if(analyzeThreadSwitch)
     {
-        static DWORD PrevThreadId = 0;
-        if(PrevThreadId == 0)
-            PrevThreadId = fdProcessInfo->dwThreadId; // Initialize to Main Thread
-        if(currentThreadId != PrevThreadId && PrevThreadId != 0)
+        if(gTitleThreadSwitchPrevId == 0)
+            gTitleThreadSwitchPrevId = fdProcessInfo->dwThreadId; // Initialize to Main Thread
+        if(currentThreadId != gTitleThreadSwitchPrevId && gTitleThreadSwitchPrevId != 0)
         {
             char threadName2[MAX_THREAD_NAME_SIZE] = "";
-            if(!ThreadGetName(PrevThreadId, threadName2) || threadName2[0] == 0)
-                strcpy_s(threadName2, formatpidtid(PrevThreadId).c_str());
+            if(!ThreadGetName(gTitleThreadSwitchPrevId, threadName2) || threadName2[0] == 0)
+                strcpy_s(threadName2, formatpidtid(gTitleThreadSwitchPrevId).c_str());
             _snprintf_s(threadswitch, _TRUNCATE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", " (switched from %s)")), threadName2);
-            PrevThreadId = currentThreadId;
+            gTitleThreadSwitchPrevId = currentThreadId;
         }
     }
     char title[deflen] = "";
@@ -859,7 +990,7 @@ static void cbGenericBreakpoint(BP_TYPE bptype, const void* ExceptionAddress = n
         breakpointExceptionAddress = duint(ExceptionAddress);
         break;
     case BPMEMORY:
-        bpPtr = BpInfoFromAddr(BPMEMORY, MemFindBaseAddr(duint(ExceptionAddress), nullptr, true));
+        bpPtr = BpInfoFromAddr(BPMEMORY, duint(ExceptionAddress));
         breakpointExceptionAddress = duint(ExceptionAddress);
         break;
     case BPDLL:
@@ -953,8 +1084,8 @@ static void cbGenericBreakpoint(BP_TYPE bptype, const void* ExceptionAddress = n
             commandCondition = 0; // Don't execute any command if an error occurs
     }
 
-    // Any script loaded right now is either paused or spinning until this lock gets set.
-    auto scriptState = ScriptAbortAwait();
+    // Any script loaded right now is either paused or temporarily yielded until this lock gets set.
+    auto scriptState = ScriptInterruptAwait(ScriptInterrupt::YieldDebugEvent);
 
     // Pause debugger before a potential scriptcmd, which would race otherwise.
     lock(WAITID_RUN);
@@ -1017,7 +1148,7 @@ static void cbGenericBreakpoint(BP_TYPE bptype, const void* ExceptionAddress = n
 
         bool commandSuccess = false;
         if(StringUtils::StartsWith(bp.commandText, "scriptcmd "))
-            commandSuccess = ScriptCmdExecAwait(bp.commandText.substr(10).c_str(), scriptState.gui, &scriptState.state);
+            commandSuccess = ScriptCmdExecAwait(bp.commandText.substr(10).c_str(), scriptState.gui, &scriptState.state) != ScriptCommandOutcome::Abort;
         else
             commandSuccess = cmddirectexec(bp.commandText.c_str());
 
@@ -1045,22 +1176,14 @@ static void cbGenericBreakpoint(BP_TYPE bptype, const void* ExceptionAddress = n
         handleBreakCondition(bp, ExceptionAddress, CIP, breakCondition == -1);
         dbgsetforeground();
         dbgsetskipexceptions(false);
-
-        // Resume script if it was running
-        if(scriptState.state == SCRIPT_RUNNING)
-        {
-            ScriptRunAsync(0, scriptState.gui);
-        }
     }
     else //resume immediately
     {
         unlock(WAITID_RUN);
-
-        if(scriptState.state == SCRIPT_RUNNING)
-        {
-            // TODO: we cannot resume running the script here (they can only be started while paused). How to handle this?
-        }
     }
+
+    if(scriptState.state != SCRIPT_PAUSED)
+        ScriptResume();
 
     // Make sure the log file error is displayed last
     if(logFileError != ERROR_SUCCESS)
@@ -1208,8 +1331,9 @@ bool cbSetModuleBreakpoints(const BREAKPOINT* bp)
 
     case BPMEMORY:
     {
-        duint size = 0;
-        MemFindBaseAddr(bp->addr, &size);
+        auto size = bp->memsize;
+        if(size == 0)
+            MemFindBaseAddr(bp->addr, &size);
         if(!SetMemoryBPXEx(bp->addr, size, (TitanMemoryBreakpointType)bp->titantype, !bp->singleshoot, cbMemoryBreakpoint))
             dprintf(QT_TRANSLATE_NOOP("DBG", "Could not set memory breakpoint %p! (SetMemoryBPXEx)\n"), bp->addr);
     }
@@ -1497,6 +1621,8 @@ static void cbCreateProcess(CREATE_PROCESS_DEBUG_INFO* CreateProcessInfo)
     fdProcessInfo->hProcess = CreateProcessInfo->hProcess;
     fdProcessInfo->hThread = CreateProcessInfo->hThread;
     varset("$hp", (duint)fdProcessInfo->hProcess, true);
+    gPausedThreadSwitchPrevId = 0;
+    gTitleThreadSwitchPrevId = 0;
 
     auto base = (duint)CreateProcessInfo->lpBaseOfImage;
     pDebuggedBase = base; //debugged base = executable
@@ -1662,6 +1788,10 @@ static void cbExitProcess(EXIT_PROCESS_DEBUG_INFO* ExitProcess)
 
 static void cbCreateThread(CREATE_THREAD_DEBUG_INFO* CreateThread)
 {
+    if(bBreakInExpected && breakInThreadStartAddress != 0 &&
+            (duint)CreateThread->lpStartAddress == breakInThreadStartAddress)
+        dwBreakInThreadId = GetDebugData()->dwThreadId;
+
     ThreadCreate(CreateThread); //update thread list
     DWORD dwThreadId = GetDebugData()->dwThreadId;
     hActiveThread = ThreadGetHandle(dwThreadId);
@@ -1740,6 +1870,12 @@ static void cbExitThread(EXIT_THREAD_DEBUG_INFO* ExitThread)
             dputs(QT_TRANSLATE_NOOP("DBG", "No threads left to switch to (bug?)"));
     }
     DWORD dwThreadId = GetDebugData()->dwThreadId;
+    if(dwThreadId == dwBreakInThreadId)
+    {
+        bBreakInExpected = false;
+        dwBreakInThreadId = 0;
+        breakInThreadStartAddress = 0;
+    }
     PLUG_CB_EXITTHREAD callbackInfo;
     callbackInfo.ExitThread = ExitThread;
     callbackInfo.dwThreadId = dwThreadId;
@@ -1779,6 +1915,48 @@ static DWORD WINAPI cbInitializationScriptThread(void*)
     return 0;
 }
 
+static void startInitializationScriptThread()
+{
+    CloseHandle(CreateThread(NULL, 0, cbInitializationScriptThread, NULL, 0, NULL));
+}
+
+static void prepareToWaitAtDebugEvent(bool pause)
+{
+    // Allow scripts and commands to resume the debug loop through WAITID_RUN.
+    lock(WAITID_RUN);
+    if(pause)
+        GuiSetDebugStateAsync(paused);
+}
+
+static void notifyDebugPaused()
+{
+    PLUG_CB_PAUSEDEBUG pauseInfo = { nullptr };
+    plugincbcall(CB_PAUSEDEBUG, &pauseInfo);
+    dbgsetforeground();
+}
+
+static void waitAtSystemBreakpoint(bool pause)
+{
+    prepareToWaitAtDebugEvent(pause);
+    if(pause)
+        notifyDebugPaused();
+    startInitializationScriptThread();
+    if(!pause)
+        unlock(WAITID_RUN);
+    wait(WAITID_RUN);
+}
+
+static void waitAtAttach()
+{
+    prepareToWaitAtDebugEvent(true);
+
+    // The attach command may now return: the process handle and thread list
+    // are initialized, and WAITID_RUN is locked before the next script runs.
+    signalDebugLoopStarted();
+    notifyDebugPaused();
+    wait(WAITID_RUN);
+}
+
 static void cbSystemBreakpoint(const void* ExceptionData) // TODO: System breakpoint event shouldn't be dropped
 {
     hActiveThread = ThreadGetHandle(GetDebugData()->dwThreadId);
@@ -1803,29 +1981,13 @@ static void cbSystemBreakpoint(const void* ExceptionData) // TODO: System breakp
     callbackInfo.reserved = 0;
     plugincbcall(CB_SYSTEMBREAKPOINT, &callbackInfo);
 
-    lock(WAITID_RUN); // Allow the user to run a script file now
     bool systemBreakpoint = settingboolget("Events", "SystemBreakpoint", true);
     if(!systemBreakpoint && bEntryIsInMzHeader)
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "It has been detected that the debuggee entry point is in the MZ header of the executable. This will cause strange behavior, so the system breakpoint has been enabled regardless of your setting. Be careful!"));
         systemBreakpoint = true;
     }
-    if(systemBreakpoint)
-    {
-        //lock
-        GuiSetDebugStateAsync(paused);
-        // Plugin callback
-        PLUG_CB_PAUSEDEBUG pauseInfo = { nullptr };
-        plugincbcall(CB_PAUSEDEBUG, &pauseInfo);
-        dbgsetforeground();
-        CloseHandle(CreateThread(NULL, 0, cbInitializationScriptThread, NULL, 0, NULL));
-    }
-    else
-    {
-        CloseHandle(CreateThread(NULL, 0, cbInitializationScriptThread, NULL, 0, NULL));
-        unlock(WAITID_RUN);
-    }
-    wait(WAITID_RUN);
+    waitAtSystemBreakpoint(systemBreakpoint);
 }
 
 static void cbLoadDll(LOAD_DLL_DEBUG_INFO* LoadDll)
@@ -1833,14 +1995,44 @@ static void cbLoadDll(LOAD_DLL_DEBUG_INFO* LoadDll)
     hActiveThread = ThreadGetHandle(GetDebugData()->dwThreadId);
     void* base = LoadDll->lpBaseOfDll;
 
+    // Retrieve the DLL path using a fallback
+    // https://github.com/x64dbg/x64dbg/issues/3756
     char DLLDebugFileName[MAX_PATH] = "";
-    if(!GetFileNameFromHandle(LoadDll->hFile, DLLDebugFileName, _countof(DLLDebugFileName)))
+    bool validPath = false;
+
+    //1 - Try kernel path from file handle
+    if(GetFileNameFromHandle(LoadDll->hFile, DLLDebugFileName, _countof(DLLDebugFileName)) &&
+            FileExists(DLLDebugFileName))
     {
-        if(!GetFileNameFromModuleHandle(fdProcessInfo->hProcess, HMODULE(base), DLLDebugFileName, _countof(DLLDebugFileName)))
-            strcpy_s(DLLDebugFileName, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "??? (GetFileNameFromHandle failed)")));
+        validPath = true;
     }
 
-    ModLoad((duint)base, 1, DLLDebugFileName);
+    //2 - Invalidate section cache and retry
+    // FSCTL_CHECK_FOR_SECTION releases cached image sections, fixing stale paths from kernel section caching.
+    // https://github.com/x64dbg/x64dbg/issues/3756
+    if(!validPath && LoadDll->hFile)
+    {
+        IO_STATUS_BLOCK iosb = {};
+        constexpr ULONG FSCTL_CHECK_FOR_SECTION = 0x90348;
+        NtFsControlFile(LoadDll->hFile, nullptr, nullptr, nullptr, &iosb, FSCTL_CHECK_FOR_SECTION, nullptr, 0, nullptr, 0);
+        if(GetFileNameFromHandle(LoadDll->hFile, DLLDebugFileName, _countof(DLLDebugFileName)) &&
+                FileExists(DLLDebugFileName))
+        {
+            validPath = true;
+        }
+    }
+
+    //3 - Try GetMappedFileNameW (with internal fallback to PEB)
+    if(!validPath)
+    {
+        validPath = GetFileNameFromModuleHandle(fdProcessInfo->hProcess, HMODULE(base), DLLDebugFileName, _countof(DLLDebugFileName));
+    }
+
+    //Give up
+    if(!validPath)
+        strcpy_s(DLLDebugFileName, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "??? (GetFileNameFromHandle failed)")));
+
+    ModLoad((duint)base, 1, DLLDebugFileName, true, LoadDll->hFile);
 
     // Update memory map
     MemUpdateMapAsync();
@@ -1860,7 +2052,7 @@ static void cbLoadDll(LOAD_DLL_DEBUG_INFO* LoadDll)
         bIsDebuggingThis = true;
         pDebuggedBase = (duint)base;
         DbCheckHash(ModContentHashFromAddr(pDebuggedBase)); //Check hash mismatch
-        if(settingboolget("Events", "EntryBreakpoint", true))
+        if(pDebuggedEntry != 0 && settingboolget("Events", "EntryBreakpoint", true))
         {
             bAlreadySetEntry = true;
             sprintf_s(command, "bp %p,\"%s\",ss", (void*)(pDebuggedBase + pDebuggedEntry), GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "entry breakpoint")));
@@ -2088,6 +2280,33 @@ static void cbException(EXCEPTION_DEBUG_INFO* ExceptionData)
     GuiSetLastException(ExceptionCode);
     lastExceptionInfo = *ExceptionData;
 
+    if(bBreakInExpected && dwBreakInThreadId != 0 &&
+            GetDebugData()->dwThreadId == dwBreakInThreadId &&
+            ExceptionCode == EXCEPTION_BREAKPOINT && ExceptionData->dwFirstChance)
+    {
+        // The pause command spawned this thread. Treat its breakpoint as a
+        // pause instead of consuming an unrelated debuggee breakpoint.
+        bBreakInExpected = false;
+        dwBreakInThreadId = 0;
+        breakInThreadStartAddress = 0;
+        dbgsetcontinuestatus(DBG_CONTINUE);
+        dputs(QT_TRANSLATE_NOOP("DBG", "paused!"));
+        auto CIP = GetContextDataEx(hActiveThread, UE_CIP);
+        DebugUpdateGuiSetStateAsync(CIP, paused);
+        _dbg_animatestop(); // Stop animating when paused
+        // Trace record
+        dbgtraceexecute(CIP);
+        //lock
+        lock(WAITID_RUN);
+        // Plugin callback
+        PLUG_CB_PAUSEDEBUG pauseInfo = { nullptr };
+        plugincbcall(CB_PAUSEDEBUG, &pauseInfo);
+        dbgsetforeground();
+        dbgsetskipexceptions(false);
+        wait(WAITID_RUN);
+        return;
+    }
+
     duint addr = (duint)ExceptionData->ExceptionRecord.ExceptionAddress;
     {
         BREAKPOINT bp;
@@ -2159,6 +2378,11 @@ static void cbException(EXCEPTION_DEBUG_INFO* ExceptionData)
     if(filter.breakOn == ExceptionBreakOn::DoNotBreak)
         return;
 
+    // The trace recorder writes an instruction when the next instruction is
+    // reached. An exception can stop execution before that happens, so flush the
+    // pending instruction before pausing on the exception.
+    TraceRecord.FlushTraceExecuteRecord();
+
     DebugUpdateGuiSetStateAsync(GetContextDataEx(hActiveThread, UE_CIP), paused);
     //lock
     lock(WAITID_RUN);
@@ -2177,10 +2401,80 @@ static void cbDebugEvent(DEBUG_EVENT* DebugEvent)
 {
     nextContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
     hActiveThread = ThreadGetHandle(GetDebugData()->dwThreadId);
+    if(DebugEvent->dwDebugEventCode == EXCEPTION_DEBUG_EVENT)
+        dwAttachMainThread = 0; //an exception makes the active thread meaningful, stop overriding the pause target
     InterlockedIncrement((volatile long*)&DbgEvents);
     PLUG_CB_DEBUGEVENT debugEventInfo;
     debugEventInfo.DebugEvent = DebugEvent;
     plugincbcall(CB_DEBUGEVENT, &debugEventInfo);
+}
+
+struct MainThreadEnumContext
+{
+    DWORD dwProcessId = 0;
+    DWORD dwVisibleWindowThread = 0;
+    DWORD dwAnyWindowThread = 0;
+};
+
+static BOOL CALLBACK cbMainThreadEnumWindows(HWND hWnd, LPARAM lParam)
+{
+    auto & context = *(MainThreadEnumContext*)lParam;
+    DWORD dwWindowProcessId = 0;
+    auto dwWindowThreadId = GetWindowThreadProcessId(hWnd, &dwWindowProcessId);
+    if(dwWindowProcessId == context.dwProcessId)
+    {
+        if(!context.dwAnyWindowThread)
+            context.dwAnyWindowThread = dwWindowThreadId;
+        if(IsWindowVisible(hWnd))
+        {
+            context.dwVisibleWindowThread = dwWindowThreadId;
+            return FALSE; //best candidate found, stop enumerating
+        }
+    }
+    return TRUE;
+}
+
+static DWORD getMainThreadId(DWORD dwProcessId)
+{
+    // Prefer the thread that owns a top-level window, because it pumps
+    // messages and can be woken up with WM_NULL by the pause command.
+    MainThreadEnumContext context;
+    context.dwProcessId = dwProcessId;
+    EnumWindows(cbMainThreadEnumWindows, (LPARAM)&context);
+    if(context.dwVisibleWindowThread)
+        return context.dwVisibleWindowThread;
+    if(context.dwAnyWindowThread)
+        return context.dwAnyWindowThread;
+
+    // Fall back to the thread that was created first.
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if(hSnapshot == INVALID_HANDLE_VALUE)
+        return 0;
+    DWORD dwMainThreadId = 0;
+    ULONGLONG earliestCreationTime = ~0ull;
+    THREADENTRY32 entry = {};
+    entry.dwSize = sizeof(entry);
+    for(auto ok = Thread32First(hSnapshot, &entry); ok; ok = Thread32Next(hSnapshot, &entry))
+    {
+        if(entry.th32OwnerProcessID != dwProcessId)
+            continue;
+        HANDLE hThread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+        if(!hThread)
+            continue;
+        FILETIME creationTime = {}, exitTime, kernelTime, userTime;
+        if(GetThreadTimes(hThread, &creationTime, &exitTime, &kernelTime, &userTime))
+        {
+            ULONGLONG time = (ULONGLONG(creationTime.dwHighDateTime) << 32) | creationTime.dwLowDateTime;
+            if(time != 0 && time < earliestCreationTime)
+            {
+                earliestCreationTime = time;
+                dwMainThreadId = entry.th32ThreadID;
+            }
+        }
+        CloseHandle(hThread);
+    }
+    CloseHandle(hSnapshot);
+    return dwMainThreadId;
 }
 
 static void cbAttachDebugger()
@@ -2198,6 +2492,23 @@ static void cbAttachDebugger()
     }
     varset("$pid", fdProcessInfo->dwProcessId, true);
 
+    // The attach event storm reports an arbitrary thread last, which would
+    // become the active thread. Remember the main (message pump) thread so
+    // the pause command can target a thread that actually executes.
+    dwAttachMainThread = getMainThreadId(fdProcessInfo->dwProcessId);
+    if(dwAttachMainThread)
+    {
+        auto hMainThread = ThreadGetHandle(dwAttachMainThread);
+        if(hMainThread)
+        {
+            // TitanEngine leaves the thread id at zero on some attach paths.
+            fdProcessInfo->dwThreadId = dwAttachMainThread;
+            hActiveThread = hMainThread;
+        }
+        else
+            dwAttachMainThread = 0;
+    }
+
     //Get on top of things
     SetForegroundWindow(GuiGetWindowHandle());
 
@@ -2211,6 +2522,9 @@ static void cbAttachDebugger()
 
     dputs(QT_TRANSLATE_NOOP("DBG", "Attached to process!"));
     dbgsetskipexceptions(false); //we are not skipping first-chance exceptions
+
+    if(bPauseAtAttach)
+        waitAtAttach();
 }
 
 cmdline_qoutes_placement_t getqoutesplacement(const char* cmdline)
@@ -2799,7 +3113,14 @@ static PROCESS_INFORMATION* InitDLLDebugW(const wchar_t* szFileName, const wchar
 static void debugLoopFunction(INIT_STRUCT* init)
 {
     //initialize variables
+    activeDebugLoopInit = init;
     bIsAttached = init->attach;
+    bPauseAtAttach = init->attach && init->pauseAtAttach;
+    dwAttachMainThread = 0;
+    bBreakInExpected = false;
+    dwBreakInThreadId = 0;
+    breakInThreadStartAddress = 0;
+    dbgclearpendingpause(false);
     dbgsetskipexceptions(false);
     bFreezeStack = false;
 
@@ -2830,9 +3151,9 @@ static void debugLoopFunction(INIT_STRUCT* init)
 
     if(!init->attach)
     {
-        // Load command line if it exists in DB
+        // Load command line if it exists in DB, but only if none was explicitly provided
         DbLoad(DbLoadSaveType::CommandLine);
-        if(!isCmdLineEmpty())
+        if(!isCmdLineEmpty() && init->commandline.empty())
         {
             char* commandLineArguments = NULL;
             commandLineArguments = getCommandLineArgs();
@@ -2865,6 +3186,14 @@ static void debugLoopFunction(INIT_STRUCT* init)
                 {
                     GuiCloseApplication();
                     return;
+                }
+                if(answer == IDNO)
+                {
+                    //No auto launching the binary on the other admin restart
+                    //https://github.com/x64dbg/x64dbg/issues/3658
+                    gInitExe.clear();
+                    gInitCmd.clear();
+                    gInitDir.clear();
                 }
             }
             else if(isElevated)
@@ -2909,9 +3238,10 @@ static void debugLoopFunction(INIT_STRUCT* init)
         gInitDir.clear();
     }
 
-    // signal that fdProcessInfo has been set
-    SetEvent(init->event);
-    init->event = nullptr;
+    // Script-driven attach must not return until its callback has initialized
+    // the process handle and thread list and locked WAITID_RUN.
+    if(!bPauseAtAttach)
+        signalDebugLoopStarted();
 
     //set custom handlers
     SetCustomHandler(UE_CH_CREATEPROCESS, (TITANCALLBACKARG)cbCreateProcess);
@@ -2998,10 +3328,16 @@ static void debugLoopFunction(INIT_STRUCT* init)
     dbgClearRtuBreakpoints();
     ModClear();
     ThreadClear();
-    WatchClear();
+    WatchClear(true);
     TraceRecord.clear();
     TraceRecord.enableTraceRecording(false, nullptr); // Stop trace recording
     bIsDebugging = false;
+    bPauseAtAttach = false;
+    dwAttachMainThread = 0;
+    bBreakInExpected = false;
+    dwBreakInThreadId = 0;
+    breakInThreadStartAddress = 0;
+    dbgclearpendingpause(false);
     GuiSetDebugState(stopped);
     GuiUpdateAllViews();
     dputs(QT_TRANSLATE_NOOP("DBG", "Debugging stopped!"));
@@ -3073,15 +3409,18 @@ void dbgcreatedebugthread(INIT_STRUCT* init)
         debugLoopFunction(init);
         bIsDebugging = false;
 
-        // Set the event in case debugLoopFunction returned early to prevent a deadlock
-        if(init->event)
-        {
-            SetEvent(init->event);
-            init->event = nullptr;
-        }
-
+        // Signal in case debugLoopFunction returned before normal startup.
+        signalDebugLoopStarted();
+        activeDebugLoopInit = nullptr;
         return 0;
     }, init, 0, nullptr);
+    if(!hDebugLoopThread)
+    {
+        init->event = nullptr;
+        CloseHandle(event);
+        dputs(QT_TRANSLATE_NOOP("DBG", "Failed to create the debug loop thread"));
+        return;
+    }
     WaitForSingleObject(event, INFINITE);
     CloseHandle(event);
 }
@@ -3112,9 +3451,13 @@ bool dbgrestartadmin()
         if(last)
             *last = L'\0';
         //TODO: possibly escape characters in gInitCmd
-        std::wstring params = L"\"" + gInitExe + L"\" \"" + gInitCmd + L"\" \"" + gInitDir + L"\"";
+        std::wstring params = L"\"" + gInitExe + L"\"";
+        if(!gInitCmd.empty())
+            params += L" -- " + gInitCmd;
+        if(!gInitDir.empty())
+            params = L"-workingDir \"" + gInitDir + L"\" " + params;
         auto result = ShellExecuteW(NULL, L"runas", file.c_str(), params.c_str(), wszProgramPath, SW_SHOWDEFAULT);
-        return INT_PTR(result) > 32 && GetLastError() == ERROR_SUCCESS;
+        return INT_PTR(result) > 32;
     }
     return false;
 }
@@ -3185,6 +3528,32 @@ void StepIntoSystem(TITANCBSTEP callback)
 {
     gStepIntoPartyCallback = callback;
     StepIntoWow64(cbStepIntoParty<mod_system>);
+}
+
+template<MODULEPARTY StopParty>
+static void cbStepOverParty()
+{
+    if(bAbortStepping || ModGetParty(GetContextDataEx(hActiveThread, UE_CIP)) == StopParty)
+    {
+        bAbortStepping = false;
+        gStepOverPartyCallback();
+    }
+    else
+    {
+        StepOverWrapper(cbStepOverParty<StopParty>);
+    }
+}
+
+void StepOverUser(TITANCBSTEP callback)
+{
+    gStepOverPartyCallback = callback;
+    StepOverWrapper(cbStepOverParty<mod_user>);
+}
+
+void StepOverSystem(TITANCBSTEP callback)
+{
+    gStepOverPartyCallback = callback;
+    StepOverWrapper(cbStepOverParty<mod_system>);
 }
 
 bool dbgisdepenabled()

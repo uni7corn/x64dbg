@@ -174,7 +174,7 @@ namespace Exprfunc
 
     duint tid()
     {
-        return duint(ThreadGetId(hActiveThread));
+        return duint(GetDebugData()->dwThreadId);
     }
 
     duint kusd()
@@ -580,7 +580,7 @@ namespace Exprfunc
         auto expr = argExpr(index);
         duint oldvalue = 0;
         valfromstring(expr.c_str(), &oldvalue);
-        valtostring(expr.c_str(), value, true);
+        valsetscalar(expr.c_str(), value, true);
         return oldvalue;
     }
 
@@ -721,7 +721,9 @@ namespace Exprfunc
         if(truncate)
         {
             assert(argv[1].type == ValueTypeNumber);
-            temp.resize(argv[1].number + 1);
+            if(argv[1].number >= temp.max_size())
+                return false;
+            temp.resize(size_t(argv[1].number) + 1);
         }
         else
         {

@@ -90,6 +90,21 @@ void CPUDump::setupContextMenu()
         return getSizeOf(d.itemSize) <= sizeof(duint) || (d.itemSize == 4 && d.dwordMode == FloatDword || d.itemSize == 8 && d.qwordMode == DoubleQword);
     });
 
+    duint addressColorCount = ConfigUint("Colors", "AddressColorCount");
+    MenuBuilder* colorMenu = new MenuBuilder(this);
+    for(duint i = 0; i < addressColorCount; i++)
+    {
+        char addressColor[MAX_SETTING_SIZE] = "";
+        if(BridgeSettingGet("Colors", QString("AddressColor%1").arg(i).toUtf8().constData(), addressColor))
+        {
+            QAction* action = makeActionColor(QColor(addressColor), SLOT(setAddressColorSlot()));
+            action->setData(uint(i + 1));
+            colorMenu->addAction(action);
+        }
+    }
+    colorMenu->addAction(makeAction(DIcon("eraser"), tr("Clear"), SLOT(clearAddressColorSlot())));
+    mMenuBuilder->addMenu(makeMenu(DIcon("color-swatches"), tr("Color")), colorMenu);
+
     MenuBuilder* breakpointMenu = new MenuBuilder(this);
     MenuBuilder* hardwareAccessMenu = new MenuBuilder(this, [this](QMenu*)
     {
@@ -255,6 +270,12 @@ void CPUDump::setupContextMenu()
         return true;
     }));
 
+    makeShortcutAction(DIcon("hex"), tr("Cycle Hex View"), SLOT(cycleHexViewSlot()), "ActionDumpViewHex");
+    makeShortcutAction(DIcon("strings"), tr("Cycle Text View"), SLOT(cycleTextViewSlot()), "ActionDumpViewText");
+    makeShortcutAction(DIcon("integer"), tr("Cycle Integer View"), SLOT(cycleIntegerViewSlot()), "ActionDumpViewInteger");
+    makeShortcutAction(DIcon("float"), tr("Cycle Float View"), SLOT(cycleFloatViewSlot()), "ActionDumpViewFloat");
+    makeShortcutAction(DIcon("address"), tr("Cycle Address View"), SLOT(cycleAddressViewSlot()), "ActionDumpViewAddress");
+
     mMenuBuilder->loadFromConfig();
     updateShortcuts();
 }
@@ -266,7 +287,7 @@ void CPUDump::getAttention()
     thread->start();
 }
 
-void CPUDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText)
+void CPUDump::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText) const
 {
     if(col && !mDescriptor.at(col - 1).isData && mDescriptor.at(col - 1).itemCount) //print comments
     {
@@ -615,7 +636,7 @@ void CPUDump::gotoPreviousReferenceSlot()
     if(count)
     {
         if(index > 0 && addr == rvaToVa(getInitialSelection()))
-            DbgValToString("$__dump_refindex", index - 1);
+            DbgValSetScalar("$__dump_refindex", index - 1);
         DbgCmdExec("dump refsearch.addr($__dump_refindex)");
         GuiReferenceSetSingleSelection(int(DbgEval("$__dump_refindex")), false);
     }
@@ -627,7 +648,7 @@ void CPUDump::gotoNextReferenceSlot()
     if(count)
     {
         if(index + 1 < count && addr == rvaToVa(getInitialSelection()))
-            DbgValToString("$__dump_refindex", index + 1);
+            DbgValSetScalar("$__dump_refindex", index + 1);
         DbgCmdExec("dump refsearch.addr($__dump_refindex)");
         GuiReferenceSetSingleSelection(int(DbgEval("$__dump_refindex")), false);
     }
@@ -706,6 +727,7 @@ void CPUDump::hexCodepageSlot()
     CodepageSelectionDialog dialog(this);
     if(dialog.exec() != QDialog::Accepted)
         return;
+    Config()->setUint("HexDump", "DefaultView", (duint)ViewHexCodepage);
     auto codepage = dialog.getSelectedCodepage();
 
     int charwidth = getCharWidth();
@@ -844,6 +866,7 @@ void CPUDump::textCodepageSlot()
     CodepageSelectionDialog dialog(this);
     if(dialog.exec() != QDialog::Accepted)
         return;
+    Config()->setUint("HexDump", "DefaultView", (duint)ViewTextCodepage);
     auto codepage = dialog.getSelectedCodepage();
 
     ColumnDescriptor colDesc;
@@ -1506,16 +1529,23 @@ void CPUDump::findPattern()
 {
     HexEditDialog hexEdit(this);
     hexEdit.isDataCopiable(false);
-    hexEdit.showStartFromSelection(true, ConfigBool("Gui", "CPUDumpStartFromSelect"));
+
+    // Setup find mode with memory region range
+    duint selectionStart = rvaToVa(getSelectionStart());
+    duint regionStart = DbgMemFindBaseAddr(selectionStart, 0);
+    duint regionSize = 0;
+    DbgMemFindBaseAddr(selectionStart, &regionSize);
+    duint regionEnd = regionStart + regionSize;
+
+    hexEdit.setupFindMode(regionStart, regionEnd, selectionStart, ConfigBool("Gui", "CPUDumpStartFromSelect"));
     hexEdit.mHexEdit->setOverwriteMode(false);
     hexEdit.setWindowTitle(tr("Find Pattern..."));
     if(hexEdit.exec() != QDialog::Accepted)
         return;
+
     bool startFromSelection = hexEdit.startFromSelection();
     Config()->setBool("Gui", "CPUDumpStartFromSelect", startFromSelection);
-    dsint addr = rvaToVa(getSelectionStart());
-    if(!startFromSelection)
-        addr = DbgMemFindBaseAddr(addr, 0);
+    dsint addr = startFromSelection ? selectionStart : regionStart;
     QString addrText = ToPtrString(addr);
     DbgCmdExec(QString("findall " + addrText + ", " + hexEdit.mHexEdit->pattern() + ", &data&"));
     emit displayReferencesWidget();
@@ -1597,6 +1627,127 @@ void CPUDump::allocMemorySlot()
             return;
         }
     }
+}
+
+CPUDump::ViewEnum_t CPUDump::getCurrentView() const
+{
+    return (ViewEnum_t)ConfigUint("HexDump", "DefaultView");
+}
+
+void CPUDump::cycleHexViewSlot()
+{
+    ViewEnum_t current = getCurrentView();
+
+    if(current == ViewHexAscii)
+        setView(ViewHexUnicode);
+    else if(current == ViewHexUnicode)
+        hexCodepageSlot();
+    else
+        setView(ViewHexAscii);
+}
+
+void CPUDump::cycleTextViewSlot()
+{
+    ViewEnum_t current = getCurrentView();
+
+    if(current == ViewTextAscii)
+        setView(ViewTextUnicode);
+    else if(current == ViewTextUnicode)
+        textCodepageSlot();
+    else
+        setView(ViewTextAscii);
+}
+
+void CPUDump::cycleIntegerViewSlot()
+{
+    ViewEnum_t current = getCurrentView();
+    static const ViewEnum_t intViews[] =
+    {
+        ViewIntegerHexByte,
+        ViewIntegerHexShort,
+        ViewIntegerHexLong,
+        ViewIntegerHexLongLong,
+        ViewIntegerSignedByte,
+        ViewIntegerSignedShort,
+        ViewIntegerSignedLong,
+        ViewIntegerSignedLongLong,
+        ViewIntegerUnsignedByte,
+        ViewIntegerUnsignedShort,
+        ViewIntegerUnsignedLong,
+        ViewIntegerUnsignedLongLong,
+    };
+
+    const size_t intViewsCount = sizeof(intViews) / sizeof(intViews[0]);
+    ViewEnum_t next = intViews[0];
+    for(size_t i = 0; i < intViewsCount; i++)
+    {
+        if(intViews[i] == current)
+        {
+            next = intViews[(i + 1) % intViewsCount];
+            break;
+        }
+    }
+
+    setView(next);
+}
+
+void CPUDump::cycleFloatViewSlot()
+{
+    ViewEnum_t current = getCurrentView();
+    static const ViewEnum_t floatViews[] =
+    {
+        ViewFloatHalf,
+        ViewFloatFloat,
+        ViewFloatDouble,
+        ViewFloatLongDouble,
+    };
+
+    const size_t floatViewsCount = sizeof(floatViews) / sizeof(floatViews[0]);
+    ViewEnum_t next = floatViews[0];
+    for(size_t i = 0; i < floatViewsCount; i++)
+    {
+        if(floatViews[i] == current)
+        {
+            next = floatViews[(i + 1) % floatViewsCount];
+            break;
+        }
+    }
+
+    setView(next);
+}
+
+void CPUDump::cycleAddressViewSlot()
+{
+    ViewEnum_t current = getCurrentView();
+
+    if(current == ViewAddressAscii || current == ViewAddress)
+        setView(ViewAddressUnicode);
+    else
+        setView(ViewAddressAscii);
+}
+
+
+void CPUDump::setAddressColorSlot()
+{
+    if(!DbgIsDebugging())
+        return;
+    QAction* action = qobject_cast<QAction*>(sender());
+    if(!action)
+        return;
+
+    unsigned int color = action->data().toUInt();
+    setAddressColor(rvaToVa(getSelectionStart()), rvaToVa(getSelectionEnd()), color);
+
+    GuiUpdateAllViews();
+}
+
+void CPUDump::clearAddressColorSlot()
+{
+    if(!DbgIsDebugging())
+        return;
+    clearAddressColor(rvaToVa(getSelectionStart()), rvaToVa(getSelectionEnd()));
+
+    GuiUpdateAllViews();
 }
 
 void CPUDump::setView(ViewEnum_t view)

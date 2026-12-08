@@ -16,6 +16,7 @@
 #include "database.h"
 #include "exception.h"
 #include "stringformat.h"
+#include "simplescript.h"
 
 static bool isInt3Exception()
 {
@@ -252,7 +253,24 @@ bool cbDebugAttach(int argc, char* argv[])
         return false;
 
     EXCLUSIVE_ACQUIRE(LockDebugStartStop);
-    cbDebugStop(argc, argv);
+
+    // Detach instead of terminate when attaching to a new process (if setting enabled)
+    if(bIsDebugging && settingboolget("Engine", "DetachOnAttach", false))
+    {
+        cbDebugDetach(argc, argv);
+
+        if(hDebugLoopThread)
+        {
+            WaitForSingleObject(hDebugLoopThread, INFINITE);
+            CloseHandle(hDebugLoopThread);
+            hDebugLoopThread = nullptr;
+        }
+    }
+    else
+    {
+        cbDebugStop(argc, argv);
+    }
+
     ASSERT_TRUE(hDebugLoopThread == nullptr);
 
     Handle hProcess = TitanOpenProcess(PROCESS_ALL_ACCESS, false, (DWORD)pid);
@@ -312,6 +330,7 @@ bool cbDebugAttach(int argc, char* argv[])
     static INIT_STRUCT init;
     init.attach = true;
     init.pid = (DWORD)pid;
+    init.pauseAtAttach = ScriptIsExecutingCommand();
     dbgcreatedebugthread(&init);
     return true;
 }
@@ -336,12 +355,14 @@ bool cbDebugDetach(int argc, char* argv[])
     detachInfo.fdProcessInfo = fdProcessInfo;
     plugincbcall(CB_DETACH, &detachInfo);
     BpEnumAll(dbgdetachDisableAllBreakpoints); // Disable all software breakpoints before detaching.
+    dbgclearpendingpause(true);
     if(!DetachDebuggerEx(fdProcessInfo->dwProcessId))
         dputs(QT_TRANSLATE_NOOP("DBG", "DetachDebuggerEx failed..."));
     else
         dputs(QT_TRANSLATE_NOOP("DBG", "Detached!"));
     _dbg_animatestop(); // Stop animating
     unlock(WAITID_RUN); // run to resume the debug loop if necessary
+    HistoryClear();
     return true;
 }
 
@@ -396,33 +417,59 @@ bool cbDebugPause(int argc, char* argv[])
         dputs(QT_TRANSLATE_NOOP("DBG", "Program is not running"));
         return false;
     }
+    // If a previous pause request has still not paused the debuggee after a
+    // few seconds, the debuggee is stuck in a wait that a current-IP
+    // breakpoint cannot interrupt. Requesting a pause again falls back to a
+    // break-in thread. This is not done right away because the extra thread
+    // can be used by the debuggee to detect the debugger.
+    uint64_t pauseGeneration = 0;
+    auto pauseAction = dbgbeginpauserequest(pauseGeneration);
+    if(pauseAction == PauseRequestAction::EscalateBreakIn)
+        return dbgspawnbreakinthread();
+    if(pauseAction == PauseRequestAction::AlreadyArmed)
+        return true;
+    // After attaching, the active thread is whatever thread reported the last
+    // attach event (usually an idle worker that never wakes up). Target the
+    // main thread instead until a real debug event selects an active thread.
+    HANDLE hPauseThread = hActiveThread;
+    if(auto mainThreadId = dbggetattachmainthread())
+    {
+        auto hMainThread = ThreadGetHandle(mainThreadId);
+        if(hMainThread)
+            hPauseThread = hMainThread;
+    }
+    // As soon as SetBPX plants the INT3, another thread can hit it and the
+    // breakpoint callback can reassign hActiveThread. Keep using this local
+    // handle so SuspendThread and ResumeThread target the same thread.
+    DWORD dwPauseThreadId = GetThreadId(hPauseThread);
     // TODO: get suspend count instead, this can be detected
     // Interesting behavior found by JustMagic, if the active thread is suspended pause would fail
-    auto previousSuspendCount = SuspendThread(hActiveThread);
+    auto previousSuspendCount = SuspendThread(hPauseThread);
     if(previousSuspendCount != 0)
     {
         if(previousSuspendCount != -1)
-            ResumeThread(hActiveThread);
+            ResumeThread(hPauseThread);
         dputs(QT_TRANSLATE_NOOP("DBG", "The active thread is suspended, switch to a running thread to pause the process"));
         // TODO: perhaps inject an INT3 in the process as an alternative to failing?
         return false;
     }
-    duint CIP = GetContextDataEx(hActiveThread, UE_CIP);
+    duint CIP = GetContextDataEx(hPauseThread, UE_CIP);
     if(!SetBPX(CIP, UE_BREAKPOINT, cbPauseBreakpoint))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Error setting breakpoint at %p! (SetBPX)\n"), CIP);
-        if(ResumeThread(hActiveThread) == -1)
+        if(ResumeThread(hPauseThread) == -1)
         {
             dputs(QT_TRANSLATE_NOOP("DBG", "Error resuming thread"));
             return false;
         }
         return false;
     }
+    dbgrecordpausebreakpoint(pauseGeneration, CIP);
     //WORKAROUND: If a program is stuck in NtUserGetMessage (GetMessage was called), this
     //will send a WM_NULL to stop the waiting. This only works if the message is not filtered.
     //OllyDbg also does this in a similar way.
-    PostThreadMessageA(ThreadGetId(hActiveThread), WM_NULL, 0, 0);
-    if(ResumeThread(hActiveThread) == -1)
+    PostThreadMessageA(dwPauseThreadId, WM_NULL, 0, 0);
+    if(ResumeThread(hPauseThread) == -1)
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Error resuming thread"));
         return false;

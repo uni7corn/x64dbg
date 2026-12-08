@@ -126,6 +126,8 @@ void SettingsDialog::LoadSettings()
     GetSettingBool("Engine", "VerboseExceptionLogging", &settings.engineVerboseExceptionLogging);
     GetSettingBool("Engine", "NoWow64SingleStepWorkaround", &settings.engineNoWow64SingleStepWorkaround);
     GetSettingBool("Engine", "DisableAslr", &settings.engineDisableAslr);
+    GetSettingBool("Engine", "DetachOnAttach", &settings.engineDetachOnAttach);
+    GetSettingBool("Engine", "DetachOnExit", &settings.engineDetachOnExit);
     if(BridgeSettingGetUint("Engine", "MaxTraceCount", &cur))
         settings.engineMaxTraceCount = int(cur);
     if(BridgeSettingGetUint("Engine", "AnimateInterval", &cur))
@@ -174,6 +176,8 @@ void SettingsDialog::LoadSettings()
     ui->chkVerboseExceptionLogging->setChecked(settings.engineVerboseExceptionLogging);
     ui->chkNoWow64SingleStepWorkaround->setChecked(settings.engineNoWow64SingleStepWorkaround);
     ui->chkDisableAslr->setChecked(settings.engineDisableAslr);
+    ui->chkDetachOnAttach->setChecked(settings.engineDetachOnAttach);
+    ui->chkDetachOnExit->setChecked(settings.engineDetachOnExit);
     ui->spinMaxTraceCount->setValue(settings.engineMaxTraceCount);
     ui->spinAnimateInterval->setValue(settings.engineAnimateInterval);
 
@@ -239,6 +243,7 @@ void SettingsDialog::LoadSettings()
     GetSettingBool("Disassembler", "NoBranchDisasmPreview", &settings.disasmNoBranchDisasmPreview);
     GetSettingBool("Disassembler", "NoSourceLineAutoComments", &settings.disasmNoSourceLineAutoComments);
     GetSettingBool("Disassembler", "AssembleOnDoubleClick", &settings.disasmAssembleOnDoubleClick);
+    GetSettingBool("Disassembler", "UseRunTrace", &settings.disasmUseRunTrace);
 
     if(BridgeSettingGetUint("Disassembler", "0xPrefixValues", &cur))
     {
@@ -270,6 +275,7 @@ void SettingsDialog::LoadSettings()
     ui->chkNoSourceLinesAutoComments->setChecked(settings.disasmNoSourceLineAutoComments);
     ui->chkDoubleClickAssemble->setChecked(settings.disasmAssembleOnDoubleClick);
     ui->spinMaximumModuleNameSize->setValue(settings.disasmMaxModuleSize);
+    ui->chkUseRunTrace->setChecked(settings.disasmUseRunTrace);
 
     //Gui tab
     GetSettingBool("Gui", "FpuRegistersLittleEndian", &settings.guiFpuRegistersLittleEndian);
@@ -281,6 +287,7 @@ void SettingsDialog::LoadSettings()
     GetSettingBool("Gui", "ShowGraphRva", &settings.guiShowGraphRva);
     GetSettingBool("Gui", "GraphZoomMode", &settings.guiGraphZoomMode);
     GetSettingBool("Gui", "ShowExitConfirmation", &settings.guiShowExitConfirmation);
+    GetSettingBool("Gui", "ShowAttachConfirmation", &settings.guiShowAttachConfirmation);
     GetSettingBool("Gui", "DisableAutoComplete", &settings.guiDisableAutoComplete);
     GetSettingBool("Gui", "AutoFollowInStack", &settings.guiAutoFollowInStack);
     GetSettingBool("Gui", "NoSeasons", &settings.guiHideSeasonalIcons);
@@ -297,6 +304,7 @@ void SettingsDialog::LoadSettings()
     ui->chkShowGraphRva->setChecked(settings.guiShowGraphRva);
     ui->chkGraphZoomMode->setChecked(settings.guiGraphZoomMode);
     ui->chkShowExitConfirmation->setChecked(settings.guiShowExitConfirmation);
+    ui->chkShowAttachConfirmation->setChecked(settings.guiShowAttachConfirmation);
     ui->chkDisableAutoComplete->setChecked(settings.guiDisableAutoComplete);
     ui->chkAutoFollowInStack->setChecked(settings.guiAutoFollowInStack);
     ui->chkHideSeasonalIcons->setChecked(settings.guiHideSeasonalIcons);
@@ -405,6 +413,8 @@ void SettingsDialog::SaveSettings()
     BridgeSettingSetUint("Engine", "HardcoreThreadSwitchWarning", settings.engineHardcoreThreadSwitchWarning);
     BridgeSettingSetUint("Engine", "NoWow64SingleStepWorkaround", settings.engineNoWow64SingleStepWorkaround);
     BridgeSettingSetUint("Engine", "DisableAslr", settings.engineDisableAslr);
+    BridgeSettingSetUint("Engine", "DetachOnAttach", settings.engineDetachOnAttach);
+    BridgeSettingSetUint("Engine", "DetachOnExit", settings.engineDetachOnExit);
 
     //Exceptions tab
     QString exceptionRange = "";
@@ -439,6 +449,7 @@ void SettingsDialog::SaveSettings()
     BridgeSettingSetUint("Disassembler", "NoSourceLineAutoComments", settings.disasmNoSourceLineAutoComments);
     BridgeSettingSetUint("Disassembler", "AssembleOnDoubleClick", settings.disasmAssembleOnDoubleClick);
     BridgeSettingSetUint("Disassembler", "MaxModuleSize", settings.disasmMaxModuleSize);
+    BridgeSettingSetUint("Disassembler", "UseRunTrace", settings.disasmUseRunTrace);
 
     //Gui tab
     BridgeSettingSetUint("Gui", "FpuRegistersLittleEndian", settings.guiFpuRegistersLittleEndian);
@@ -450,6 +461,7 @@ void SettingsDialog::SaveSettings()
     BridgeSettingSetUint("Gui", "ShowGraphRva", settings.guiShowGraphRva);
     BridgeSettingSetUint("Gui", "GraphZoomMode", settings.guiGraphZoomMode);
     BridgeSettingSetUint("Gui", "ShowExitConfirmation", settings.guiShowExitConfirmation);
+    BridgeSettingSetUint("Gui", "ShowAttachConfirmation", settings.guiShowAttachConfirmation);
     BridgeSettingSetUint("Gui", "DisableAutoComplete", settings.guiDisableAutoComplete);
     BridgeSettingSetUint("Gui", "AutoFollowInStack", settings.guiAutoFollowInStack);
     BridgeSettingSetUint("Gui", "NoSeasons", settings.guiHideSeasonalIcons);
@@ -860,7 +872,11 @@ void SettingsDialog::on_btnDeleteRange_clicked()
 
 void SettingsDialog::on_btnIgnoreLast_clicked()
 {
-    QMessageBox msg(QMessageBox::Question, tr("Question"), QString().sprintf(tr("Are you sure you want to add %.8X?").toUtf8().constData(), lastException));
+    QString exceptionText = QString().asprintf("%.8X", lastException);
+    auto found = exceptionNames.find(lastException);
+    if(found != exceptionNames.end())
+        exceptionText += QString(" (%1)").arg(found->second);
+    QMessageBox msg(QMessageBox::Question, tr("Question"), tr("Are you sure you want to add %1?").arg(exceptionText));
     msg.setWindowIcon(DIcon("question"));
     msg.setParent(this, Qt::Dialog);
     msg.setWindowFlags(msg.windowFlags() & (~Qt::WindowContextHelpButtonHint));
@@ -963,6 +979,11 @@ void SettingsDialog::on_chkUppercase_stateChanged(int arg1)
 {
     bTokenizerConfigUpdated = true;
     settings.disasmUppercase = arg1 != Qt::Unchecked;
+}
+
+void SettingsDialog::on_chkUseRunTrace_toggled(bool checked)
+{
+    settings.disasmUseRunTrace = checked;
 }
 
 void SettingsDialog::on_chkOnlyCipAutoComments_stateChanged(int arg1)
@@ -1077,6 +1098,16 @@ void SettingsDialog::on_chkDisableAslr_toggled(bool checked)
     settings.engineDisableAslr = checked;
 }
 
+void SettingsDialog::on_chkDetachOnAttach_toggled(bool checked)
+{
+    settings.engineDetachOnAttach = checked;
+}
+
+void SettingsDialog::on_chkDetachOnExit_toggled(bool checked)
+{
+    settings.engineDetachOnExit = checked;
+}
+
 void SettingsDialog::on_chkNoCurrentModuleText_toggled(bool checked)
 {
     bTokenizerConfigUpdated = true;
@@ -1133,6 +1164,11 @@ void SettingsDialog::on_chkGraphZoomMode_toggled(bool checked)
 void SettingsDialog::on_chkShowExitConfirmation_toggled(bool checked)
 {
     settings.guiShowExitConfirmation = checked;
+}
+
+void SettingsDialog::on_chkShowAttachConfirmation_toggled(bool checked)
+{
+    settings.guiShowAttachConfirmation = checked;
 }
 
 void SettingsDialog::on_chkDisableAutoComplete_toggled(bool checked)

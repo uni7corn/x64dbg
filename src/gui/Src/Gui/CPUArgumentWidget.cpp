@@ -99,10 +99,11 @@ void CPUArgumentWidget::refreshData()
         duint argOffset = mStackOffset + i * sizeof(duint);
         QString expr = argOffset ? QString("%1+%2").arg(stackLocation).arg(ToHexString(argOffset)) : stackLocation;
 
-        QString format = defaultArgFormat("", QString("[%1]").arg(expr));
+        QString valueExpr = QString("[%1]").arg(expr);
+        QString format = defaultArgFormat("", valueExpr);
         auto data = StringFormatInline(format);
         auto text = defaultArgFieldFormat(defaultArgName("", argCount + i + 1), data);
-        mArgumentValues.push_back(DbgValFromString(expr.toUtf8().constData()));
+        mArgumentValues.push_back(DbgValFromString(valueExpr.toUtf8().constData()));
         mTable->setCellContent(argCount + i, 0, text);
     }
 
@@ -148,7 +149,7 @@ void CPUArgumentWidget::contextMenuSlot(QPoint pos)
         if(DbgMemIsValidReadPtr(valueAddr))
         {
             configAction(menu, DIcon(ArchValue("processor32", "processor64")), mFollowAddrDisasm, valueAddrText, tr("Disassembler"));
-            configAction(menu, DIcon("dump"), mFollowDump, valueAddrText, tr("Dump"));
+            configAction(menu, DIcon("dump"), mFollowAddrDump, valueAddrText, tr("Dump"));
             if(inStackRange(valueAddr))
                 configAction(menu, DIcon("stack"), mFollowAddrStack, valueAddrText, tr("Stack"));
         }
@@ -161,7 +162,7 @@ void CPUArgumentWidget::contextMenuSlot(QPoint pos)
     {
         menu.addSeparator();
 
-        mCopyClipboard->setText(QString("Copy Value"));
+        mCopyClipboard->setText(tr("Copy Value"));
         mCopyClipboard->setIcon(DIcon("copy"));
         mCopyClipboard->setObjectName(ToHexString(value));
         menu.addAction(mCopyClipboard);
@@ -243,6 +244,7 @@ void CPUArgumentWidget::loadConfig()
 void CPUArgumentWidget::setupTable()
 {
     connect(mTable, SIGNAL(contextMenuSignal(QPoint)), this, SLOT(contextMenuSlot(QPoint)));
+    mTable->setAccessibleName(tr("Arguments"));
     mTable->enableMultiSelection(false);
     mTable->setShowHeader(false);
     mTable->addColumnAt(0, "", false);

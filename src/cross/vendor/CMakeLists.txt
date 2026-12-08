@@ -47,21 +47,25 @@ FetchContent_Declare(linux-pe
 )
 FetchContent_MakeAvailable(linux-pe)
 
-message(STATUS "Fetching PatternLanguage (3e98b047c52c07bb1816bd0936f561ce7797469d)...")
+message(STATUS "Fetching PatternLanguage (werror-fixes)...")
 FetchContent_Declare(PatternLanguage
 	GIT_REPOSITORY
-		"https://github.com/WerWolv/PatternLanguage"
+		"https://github.com/mrexodia/PatternLanguage"
 	GIT_TAG
-		3e98b047c52c07bb1816bd0936f561ce7797469d
+		werror-fixes
 )
 FetchContent_MakeAvailable(PatternLanguage)
 
-message(STATUS "Fetching udmp-parser (bc5952eda39ba0b1a07fc57f57d166292f1e9563)...")
+set_target_properties(libpl PROPERTIES
+    UNITY_BUILD ON
+)
+
+message(STATUS "Fetching udmp-parser (2fff7ac40f22118cd7e68b1df71dbfd22a4906f6)...")
 FetchContent_Declare(udmp-parser
 	GIT_REPOSITORY
-		"https://github.com/mrexodia/udmp-parser"
+		"https://github.com/0vercl0k/udmp-parser"
 	GIT_TAG
-		bc5952eda39ba0b1a07fc57f57d166292f1e9563
+		2fff7ac40f22118cd7e68b1df71dbfd22a4906f6
 	SOURCE_SUBDIR
 		src
 )

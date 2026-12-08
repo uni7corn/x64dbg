@@ -2,7 +2,10 @@
 #include <QtWin>
 #include <QApplication>
 #include <QMessageBox>
+#include <QCheckBox>
 #include <QDir>
+#include <QPixmap>
+#include <QPainter>
 #include "LineEditDialog.h"
 #include "ComboBoxDialog.h"
 #include "StringUtil.h"
@@ -81,13 +84,30 @@ bool SimpleChoiceBox(QWidget* parent, const QString & title, QString defaultValu
         return false;
 }
 
-void SimpleErrorBox(QWidget* parent, const QString & title, const QString & text)
+void SimpleErrorBox(QWidget* parent, const QString & title, const QString & text, const char* doNotShowAgainSetting)
 {
+    duint currentSetting = 0;
+    if(doNotShowAgainSetting && BridgeSettingGetUint("Gui", doNotShowAgainSetting, &currentSetting) && currentSetting)
+        return;
+
     QMessageBox msg(QMessageBox::Critical, title, text, QMessageBox::NoButton, parent);
     msg.setWindowIcon(DIcon("fatal-error"));
     msg.setParent(parent, Qt::Dialog);
     msg.setWindowFlags(msg.windowFlags() & (~Qt::WindowContextHelpButtonHint));
+
+    QCheckBox* checkBox = nullptr;
+    if(doNotShowAgainSetting)
+    {
+        checkBox = new QCheckBox(QObject::tr("Do not show again"));
+        msg.setCheckBox(checkBox);
+    }
+
     msg.exec();
+
+    if(doNotShowAgainSetting)
+    {
+        BridgeSettingSetUint("Gui", doNotShowAgainSetting, checkBox->isChecked());
+    }
 }
 
 void SimpleWarningBox(QWidget* parent, const QString & title, const QString & text)
@@ -226,8 +246,8 @@ bool ExportCSV(dsint rows, dsint columns, std::vector<QString> headers, std::fun
         bool utf16;
         bool isTSV;
         isTSV = browse.path.endsWith(".tsv", Qt::CaseInsensitive);
-        csv = _wfopen(browse.path.toStdWString().c_str(), L"wb");
-        if(csv == NULL)
+        auto err = _wfopen_s(&csv, browse.path.toStdWString().c_str(), L"wb");
+        if(err != 0 || csv == nullptr)
         {
             goto FAILED_NOFCLOSE;
         }
@@ -365,6 +385,18 @@ QIcon DIconHelper(QString name)
     return QIcon::fromTheme(name);
 }
 
+QString withDateTimeSuffix(const QString & path)
+{
+    QString result = path;
+    auto extensionIdx = result.lastIndexOf('.');
+    if(extensionIdx == -1)
+    {
+        extensionIdx = result.length();
+    }
+    result.insert(extensionIdx, "-" + isoDateTime());
+    return result;
+}
+
 QString getDbPath(const QString & filename, bool addDateTimeSuffix)
 {
     auto path = QString("%1/db").arg(QString::fromWCharArray(BridgeUserDirectory()));
@@ -375,13 +407,7 @@ QString getDbPath(const QString & filename, bool addDateTimeSuffix)
         // Add a date suffix before the extension
         if(addDateTimeSuffix)
         {
-            auto extensionIdx = path.lastIndexOf('.');
-            if(extensionIdx == -1)
-            {
-                extensionIdx = path.length();
-            }
-            auto suffix = "-" + isoDateTime();
-            path.insert(extensionIdx, suffix);
+            path = withDateTimeSuffix(path);
         }
     }
     return QDir::toNativeSeparators(path);
@@ -396,4 +422,45 @@ QString mainModuleName(bool extension)
         return name;
     }
     return QString();
+}
+
+QString mainModulePath()
+{
+    auto base = DbgEval("mod.main()");
+    char name[MAX_MODULE_SIZE] = "";
+    char path[MAX_MODULE_SIZE] = "";
+    if(base && DbgFunctions()->ModNameFromAddr(base, name, false) && DbgFunctions()->ModPathFromName(name, path, MAX_MODULE_SIZE))
+    {
+        return path;
+    }
+    return QString();
+}
+
+QString getProgramPath(const QString & filename, bool addDateTimeSuffix)
+{
+    auto path = QFileInfo(mainModulePath()).dir().path();
+    if(!filename.isEmpty())
+    {
+        path += '/';
+        path += filename;
+        // Add a date suffix before the extension
+        if(addDateTimeSuffix)
+        {
+            path = withDateTimeSuffix(path);
+        }
+    }
+    return QDir::toNativeSeparators(path);
+}
+
+QIcon ColorIcon(QColor color, int size)
+{
+    QPixmap pixmap(size, size);
+    color.setAlpha(255);
+    pixmap.fill(color);
+
+    QPainter painter(&pixmap);
+    painter.setPen(QColor(0, 0, 0, 100));
+    painter.drawRect(0, 0, size - 1, size - 1);
+
+    return QIcon(pixmap);
 }
